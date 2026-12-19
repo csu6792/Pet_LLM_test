@@ -375,6 +375,8 @@
     let placeName = '';
     let engine = null;
     let modelLabel = '';
+    let modelBaseTemp = 0.7;         // LFM 系列官方建議較低溫度（約 0.3~0.5）
+    let modelHasThinkFlag = false;   // 只有 Qwen3 / Qwen3.5 系列支援 enable_thinking
     let isGenerating = false;
     let isTalking = false;
     let appReady = false;          // LLM 載入 + 暖機成功後才為 true
@@ -1257,8 +1259,8 @@
       `https://esm.sh/@mlc-ai/web-llm@${WEBLLM_VERSION}`
     ];
     // 有 shader-f16 用 q4f16（較小較快），否則用 q4f32
-    const MODEL_F16 = 'Qwen3.5-0.8B-q4f16_1-MLC';
-    const MODEL_F32 = 'Qwen3.5-0.8B-q4f32_1-MLC';
+    const MODEL_F16 = 'LFM2.5-1.2B-Instruct-q4f16_1-MLC';
+    const MODEL_F32 = 'LFM2.5-1.2B-Instruct-q4f32_1-MLC';
 
     const STEPS = ['檢查 WebGPU', '載入 WebLLM 函式庫', '下載並編譯模型', '模型暖機測試', '取得天氣'];
     class BootError extends Error {}
@@ -1332,6 +1334,8 @@
       const modelId = [hasF16 ? MODEL_F16 : null, MODEL_F32].filter(Boolean).find(id => available.has(id));
       if (!modelId) throw new BootError(`WebLLM ${WEBLLM_VERSION} 的內建模型清單中找不到 ${MODEL_F16} / ${MODEL_F32}。`);
       modelLabel = modelId.replace('-MLC', '');
+      modelHasThinkFlag = /^Qwen3/.test(modelId);
+      modelBaseTemp = /^LFM/.test(modelId) ? 0.5 : 0.7;
 
       setStep(2, 'active', modelLabel);
       const t0 = performance.now();
@@ -1388,7 +1392,7 @@
         const r = await engine.chat.completions.create({
           messages: [{ role: 'user', content: '用一個字回答：汪' }],
           max_tokens: 16, temperature: 0.3,
-          ...(USE_THINKING ? {} : { extra_body: { enable_thinking: false } })
+          ...((!USE_THINKING && modelHasThinkFlag) ? { extra_body: { enable_thinking: false } } : {})
         });
         const out = r.choices?.[0]?.message?.content;
         if (typeof out !== 'string') throw new Error('模型沒有回傳文字');
@@ -1552,7 +1556,7 @@
           messages, temperature, top_p: noThink ? 0.8 : 0.95, stream: true,
           max_tokens: noThink ? 80 : 320,
           ...(noThink ? { presence_penalty: 0.5 } : {}),
-          ...(noThink ? { extra_body: { enable_thinking: false } } : {})
+          ...((noThink && modelHasThinkFlag) ? { extra_body: { enable_thinking: false } } : {})
         });
         let raw = '', n = 0, overrun = false;
         for await (const chunk of stream) {
@@ -1582,7 +1586,7 @@
 
       for (let attempt = 0; attempt < 2 && !text; attempt++) {
         try {
-          const r = await runOnce(!USE_THINKING, USE_THINKING ? 0.6 + attempt * 0.1 : 0.7 + attempt * 0.1);
+          const r = await runOnce(!USE_THINKING, USE_THINKING ? 0.6 + attempt * 0.1 : modelBaseTemp + attempt * 0.1);
           if (isGoodThought(r.text)) { text = r.text; mode = USE_THINKING ? '思考' : '生成'; }
           else if (r.overrun) break;          // 想太久就不再重想，直接補救
         } catch (err) {
@@ -1595,7 +1599,7 @@
       if (!text && USE_THINKING && RESCUE_WITHOUT_THINK) {
         try {
           try { await engine.resetChat(); } catch (e) {}
-          const r = await runOnce(true, 0.7);
+          const r = await runOnce(true, modelBaseTemp);
           const fixed = r.text.replace(/用戶|使用者/g, '主人');
           if (fixed.length >= 2 && !BAD_VOICE.test(fixed)) { text = fixed; mode = '快速補答'; }
         } catch (err) { lastErr = err; console.error('快速補答失敗：', err); }
