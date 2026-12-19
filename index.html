@@ -1440,11 +1440,22 @@
 5. 思考請極短，一兩句就好，直接想出狗狗會說的話。`;
 
     const DOG_SHOTS = [
-      ['【感受】天氣：晴朗 26度，白天。心情：開心。剛剛：主人摸了摸我。', '汪汪！主人摸我了～尾巴停不下來啦！'],
-      ['【感受】天氣：下雨 18度，傍晚。心情：有點憂鬱。剛剛：安靜發呆。', '外面嘩啦啦的…主人坐我旁邊好不好？'],
-      ['【感受】天氣：大致晴朗 24度，深夜。心情：想睡覺。剛剛：沒什麼事。', '哈啊～眼皮好重…我先趴一下下喔。']
+      ['【感受】天氣：晴朗 26度，白天。心情：開心。\n【重點】主人摸了摸我', '汪！主人的手好暖，我再蹭一下。'],
+      ['【感受】天氣：下雨 18度，傍晚。心情：有點憂鬱。\n【重點】天氣', '外面一直滴答滴答…主人陪我待在家好不好？'],
+      ['【感受】天氣：大致晴朗 24度，深夜。心情：想睡覺。\n【重點】時間', '好晚了喔，我的眼睛快睜不開了…晚安主人。'],
+      ['【感受】天氣：晴朗 36度，白天。心情：熱到吐舌。\n【重點】天氣', '哈～哈～今天好熱，我想躺在涼涼的地板上。'],
+      ['【感受】天氣：雷雨 22度，傍晚。心情：緊張。\n【重點】天氣', '剛剛轟隆一聲嚇到我了，我要躲在主人腳邊。'],
+      ['【感受】天氣：晴朗 25度，白天。心情：超興奮。\n【重點】我跑到主人指的地方', '我衝過來啦！主人看我跑得快不快？']
     ];
     const BAD_VOICE = /用戶|使用者|作為|助手|AI|模型|好的[，,]/;
+    // 輸出品質檢查：太長、語氣詞堆疊、或和上一句太像都視為失敗
+    function isGoodThought(t) {
+      if (t.length < 4 || t.length > 40) return false;
+      if (BAD_VOICE.test(t)) return false;
+      if ((t.match(/[～~]/g) || []).length > 1) return false;
+      if (dogState.lastThought && t.slice(0, 6) === dogState.lastThought.slice(0, 6)) return false;
+      return true;
+    }
 
     // 狗狗想法：只使用 LLM，沒有預設語料。串流輸出 + 思考預算，避免卡在思考太久
     async function generateThought(contextHint = '') {
@@ -1462,14 +1473,27 @@
       const weatherDesc = weatherData ? weatherCodeToText(weatherData.weather_code) : '未知';
       const period = getTimePeriodInfo();
       const emotionText = emotionMap[currentEmotion]?.text || '平常';
-      const body = [];
-      if (dogState.moodNote) body.push(dogState.moodNote);
-      body.push(`精力${Math.round(dogState.energy)}`, `想玩${Math.round(dogState.playfulness)}`, `睏意${Math.round(dogState.sleepiness)}`);
 
-      const total = interactionHistory.petCount + interactionHistory.runCount;
-      const userPrompt = `【感受】天氣：${weatherDesc} ${temp}度，${period.label}。心情：${emotionText}（${currentEmotionReason}）。身體：${body.join('、')}。`
-        + `主人陪我玩了 ${total} 次。剛剛：${contextHint || '安靜待著'}。`
-        + (dogState.lastThought ? `我上一句說：「${dogState.lastThought}」，這次換不一樣的。` : '');
+      // 狀態用文字描述，不給數字，避免小模型亂引用
+      const body = [];
+      if (dogState.energy >= 65) body.push('精力充沛'); else if (dogState.energy <= 30) body.push('沒什麼力氣');
+      if (dogState.sleepiness >= 65) body.push('很睏');
+      if (dogState.playfulness >= 70) body.push('很想玩');
+      if (dogState.attention <= 25) body.push('想被摸摸');
+
+      // 這次想說的「重點」：有剛發生的事就說那件事，否則輪流挑一個主題
+      let focus;
+      if (/摸/.test(contextHint)) focus = '主人摸了摸我';
+      else if (/跑到/.test(contextHint)) focus = '我跑到主人指的地方';
+      else {
+        const topics = ['天氣', '時間', '心情', '身體的感覺'].filter(t => t !== dogState.lastFocus);
+        focus = topics[Math.floor(Math.random() * topics.length)];
+      }
+      dogState.lastFocus = focus;
+
+      const userPrompt = `【感受】天氣：${weatherDesc} ${temp}度，${period.label}。心情：${emotionText}。${body.length ? '身體：' + body.join('、') + '。' : ''}\n`
+        + `【重點】${focus}`
+        + (dogState.lastThought ? `\n（我上一句是「${dogState.lastThought}」，這次要說不同的內容）` : '');
 
       const messages = [{ role: 'system', content: DOG_SYSTEM }];
       DOG_SHOTS.forEach(([u, a]) => { messages.push({ role: 'user', content: u }, { role: 'assistant', content: a }); });
@@ -1478,7 +1502,7 @@
       // 一次串流生成；回傳 { text, overrun }
       const runOnce = async (noThink, temperature) => {
         const stream = await engine.chat.completions.create({
-          messages, temperature, stream: true,
+          messages, temperature, top_p: noThink ? 0.8 : 0.95, stream: true,
           max_tokens: noThink ? 70 : 320,
           ...(noThink ? { extra_body: { enable_thinking: false } } : {})
         });
@@ -1506,8 +1530,8 @@
 
       for (let attempt = 0; attempt < 2 && !text; attempt++) {
         try {
-          const r = await runOnce(false, 0.85 + attempt * 0.1);
-          if (r.text.length >= 2 && !BAD_VOICE.test(r.text)) { text = r.text; mode = '思考'; }
+          const r = await runOnce(false, 0.6 + attempt * 0.1);
+          if (isGoodThought(r.text)) { text = r.text; mode = '思考'; }
           else if (r.overrun) break;          // 想太久就不再重想，直接補救
         } catch (err) { lastErr = err; console.error('生成失敗：', err); break; }
       }
@@ -1515,9 +1539,9 @@
       if (!text && RESCUE_WITHOUT_THINK) {
         try {
           try { await engine.resetChat(); } catch (e) {}
-          const r = await runOnce(true, 0.9);
+          const r = await runOnce(true, 0.7);
           const fixed = r.text.replace(/用戶|使用者/g, '主人');
-          if (fixed.length >= 2) { text = fixed; mode = '快速補答'; }
+          if (fixed.length >= 2 && !BAD_VOICE.test(fixed)) { text = fixed; mode = '快速補答'; }
         } catch (err) { lastErr = err; console.error('快速補答失敗：', err); }
       }
 
