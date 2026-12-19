@@ -1,0 +1,1509 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>3D 天氣狗狗 · WebLLM 情緒與互動系統</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%; height: 100%;
+      overflow: hidden;
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
+      background: #0f172a;
+      color: white;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    #canvas-container { position: absolute; inset: 0; z-index: 1; }
+    canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+
+    .ui { position: absolute; z-index: 10; pointer-events: none; }
+
+    .top-bar {
+      top: 0; left: 0; right: 0;
+      padding: 16px 20px;
+      background: linear-gradient(to bottom, rgba(0,0,0,0.58), transparent);
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+    }
+
+    .weather-info {
+      background: rgba(255,255,255,0.12);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-radius: 16px;
+      padding: 12px 16px;
+      font-size: 14px;
+      line-height: 1.5;
+      max-width: 220px;
+      border: 1px solid rgba(255,255,255,0.09);
+    }
+    .weather-info .temp { font-size: 28px; font-weight: 300; }
+    .weather-info .env-sub { font-size: 12px; opacity: 0.78; margin-top: 2px; }
+
+    .right-stack {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 8px;
+    }
+
+    .emotion-badge {
+      background: rgba(255,255,255,0.15);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border-radius: 999px;
+      padding: 8px 14px;
+      font-size: 14px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+      border: 1px solid rgba(255,255,255,0.12);
+    }
+
+    .action-chip {
+      pointer-events: auto;
+      background: rgba(255,255,255,0.15);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border: 1px solid rgba(255,255,255,0.16);
+      color: white;
+      border-radius: 999px;
+      padding: 8px 14px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: background 0.2s, transform 0.15s;
+    }
+    .action-chip:hover { background: rgba(255,255,255,0.24); }
+    .action-chip:active { transform: scale(0.96); }
+
+    .status-panel {
+      position: absolute;
+      top: 138px;
+      right: 20px;
+      width: min(300px, calc(100vw - 40px));
+      background: rgba(15, 23, 42, 0.86);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border: 1px solid rgba(255,255,255,0.15);
+      border-radius: 18px;
+      padding: 14px 16px;
+      z-index: 20;
+      display: none;
+      font-size: 12px;
+      box-shadow: 0 14px 34px rgba(0,0,0,0.45);
+    }
+    .status-panel.open { display: block; }
+    .panel-title {
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .stat-row { margin-bottom: 8px; }
+    .stat-label { display: flex; justify-content: space-between; margin-bottom: 3px; opacity: 0.88; }
+    .stat-bar { height: 6px; background: rgba(255,255,255,0.12); border-radius: 99px; overflow: hidden; }
+    .stat-fill { height: 100%; border-radius: 99px; transition: width 0.35s ease; }
+    .log-list {
+      margin-top: 10px;
+      max-height: 140px;
+      overflow-y: auto;
+      border-top: 1px solid rgba(255,255,255,0.1);
+      padding-top: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .log-item { background: rgba(255,255,255,0.06); border-radius: 8px; padding: 6px 8px; line-height: 1.35; opacity: 0.92; }
+    .log-time { opacity: 0.58; font-size: 10px; margin-right: 4px; }
+
+    .speech-bubble {
+      position: absolute;
+      bottom: 64px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: min(90vw, 430px);
+      background: rgba(255,255,255,0.14);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border-radius: 20px;
+      padding: 16px 20px;
+      font-size: 16px;
+      line-height: 1.55;
+      text-align: center;
+      z-index: 10;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.4s;
+      border: 1px solid rgba(255,255,255,0.12);
+      box-shadow: 0 10px 28px rgba(0,0,0,0.28);
+    }
+    .speech-bubble.show { opacity: 1; }
+    .speech-bubble .label { font-size: 12px; opacity: 0.72; margin-bottom: 6px; }
+
+    /* ===== 載入遮罩：LLM 完成載入並通過暖機測試前，無法進入 ===== */
+    .loading-overlay {
+      position: absolute;
+      inset: 0;
+      z-index: 50;
+      background: radial-gradient(ellipse at 50% 35%, #1e293b 0%, #0f172a 70%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      padding: 24px;
+      text-align: center;
+      transition: opacity 0.5s ease;
+    }
+    .loading-overlay.fade { opacity: 0; pointer-events: none; }
+    .loading-overlay.hide { display: none; }
+
+    .progress-bar {
+      width: min(320px, 80vw);
+      height: 8px;
+      background: rgba(255,255,255,0.15);
+      border-radius: 99px;
+      overflow: hidden;
+    }
+    .progress-bar .fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #38bdf8, #818cf8);
+      border-radius: 99px;
+      transition: width 0.3s;
+    }
+    .steps {
+      list-style: none;
+      text-align: left;
+      font-size: 14px;
+      line-height: 1.9;
+      min-width: min(300px, 80vw);
+    }
+    .steps li { display: flex; gap: 10px; align-items: baseline; opacity: 0.45; transition: opacity .25s; }
+    .steps li.active, .steps li.done, .steps li.error { opacity: 1; }
+    .steps li .ico { width: 20px; text-align: center; flex: none; }
+    .steps li .note { font-size: 11px; opacity: 0.6; margin-left: auto; padding-left: 8px; }
+    .steps li.active .ico { animation: pulse 1s ease-in-out infinite; }
+    @keyframes pulse { 50% { opacity: 0.3; } }
+
+    .error-box {
+      max-width: min(440px, 90vw);
+      background: rgba(239,68,68,0.14);
+      border: 1px solid rgba(248,113,113,0.5);
+      border-radius: 14px;
+      padding: 14px 16px;
+      font-size: 13px;
+      line-height: 1.6;
+      text-align: left;
+    }
+    .error-box[hidden] { display: none; }
+    .retry-btn {
+      margin-top: 10px;
+      pointer-events: auto;
+      background: #3b82f6;
+      border: none;
+      color: white;
+      padding: 9px 18px;
+      border-radius: 999px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .retry-btn:active { transform: scale(0.96); }
+
+    .hint {
+      position: absolute;
+      bottom: 162px;
+      left: 0; right: 0;
+      padding: 0 16px;
+      text-align: center;
+      font-size: 13px;
+      opacity: 0.62;
+      z-index: 5;
+      pointer-events: none;
+    }
+
+    .regen-btn {
+      position: absolute;
+      bottom: 18px;
+      right: 20px;
+      z-index: 15;
+      pointer-events: auto;
+      background: rgba(255,255,255,0.16);
+      border: 1px solid rgba(255,255,255,0.14);
+      color: white;
+      padding: 10px 16px;
+      border-radius: 999px;
+      font-size: 13px;
+      cursor: pointer;
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      transition: background 0.2s, transform 0.15s;
+    }
+    .regen-btn:hover { background: rgba(255,255,255,0.24); }
+    .regen-btn:active { transform: scale(0.96); }
+
+    @media (max-width: 600px) {
+      .top-bar { padding: 12px 14px; }
+      .weather-info { padding: 10px 12px; max-width: 170px; font-size: 13px; }
+      .weather-info .temp { font-size: 24px; }
+      .emotion-badge, .action-chip { padding: 6px 11px; font-size: 12px; }
+      .status-panel { top: 126px; right: 14px; }
+      .speech-bubble { bottom: 68px; font-size: 15px; padding: 14px 16px; }
+      .hint { bottom: 164px; font-size: 12px; }
+      .regen-btn { bottom: 16px; right: 14px; padding: 9px 14px; font-size: 12px; }
+    }
+  </style>
+</head>
+<body>
+  <div id="canvas-container"></div>
+
+  <!-- 載入遮罩：必須等 WebGPU、模型、暖機測試全部成功才會解除 -->
+  <div class="loading-overlay" id="loading">
+    <div style="font-size:40px">🐶</div>
+    <div id="loadText" style="font-size:16px">正在準備天氣與 3D 狗狗...</div>
+    <ul class="steps" id="stepList"></ul>
+    <div class="progress-bar"><div class="fill" id="progressFill"></div></div>
+    <div id="loadDetail" style="font-size:12px;opacity:0.65;max-width:340px;min-height:34px">
+      首次載入需下載約 400~500 MB 的模型，之後會從瀏覽器快取讀取，請保持網路連線
+    </div>
+    <div class="error-box" id="errorBox" hidden>
+      <div id="errorMsg"></div>
+      <button class="retry-btn" id="retryBtn" type="button">重新嘗試載入</button>
+    </div>
+  </div>
+
+  <!-- 頂部環境與狀態列 -->
+  <div class="ui top-bar">
+    <div class="weather-info">
+      <div class="temp" id="tempDisplay">--°</div>
+      <div id="placeDisplay">定位中...</div>
+      <div id="descDisplay">--</div>
+      <div class="env-sub" id="timePeriodDisplay">時段偵測中...</div>
+    </div>
+    <div class="right-stack">
+      <div class="emotion-badge" id="emotionBadge">
+        <span id="emotionEmoji">🐶</span>
+        <span id="emotionText">載入中</span>
+        <span id="emotionScore" style="font-size:11px;opacity:0.75;"></span>
+      </div>
+      <div class="emotion-badge" id="llmStatus" style="font-size:12px;opacity:0.88;">
+        LLM 載入中...
+      </div>
+      <button class="action-chip" id="togglePanelBtn" type="button">📊 情緒與互動紀錄</button>
+    </div>
+  </div>
+
+  <!-- 情緒與互動紀錄面板 -->
+  <div class="status-panel" id="statusPanel">
+    <div class="panel-title">
+      <span>情緒與互動狀態</span>
+      <span id="emotionReason" style="font-size:11px;font-weight:400;opacity:0.78;">--</span>
+    </div>
+
+    <div class="stat-row">
+      <div class="stat-label"><span>精力 Energy</span><span id="valEnergy">70</span></div>
+      <div class="stat-bar"><div class="stat-fill" id="barEnergy" style="width:70%;background:#34d399;"></div></div>
+    </div>
+    <div class="stat-row">
+      <div class="stat-label"><span>想玩度 Playfulness</span><span id="valPlay">60</span></div>
+      <div class="stat-bar"><div class="stat-fill" id="barPlay" style="width:60%;background:#60a5fa;"></div></div>
+    </div>
+    <div class="stat-row">
+      <div class="stat-label"><span>關注度 Attention</span><span id="valAttention">40</span></div>
+      <div class="stat-bar"><div class="stat-fill" id="barAttention" style="width:40%;background:#f472b6;"></div></div>
+    </div>
+    <div class="stat-row">
+      <div class="stat-label"><span>睏意 Sleepiness</span><span id="valSleep">20</span></div>
+      <div class="stat-bar"><div class="stat-fill" id="barSleep" style="width:20%;background:#a78bfa;"></div></div>
+    </div>
+
+    <div class="log-list" id="interactionLogList">
+      <div class="log-item" style="opacity:0.65;">尚無互動紀錄，試著點擊狗狗或地板吧！</div>
+    </div>
+  </div>
+
+  <div class="hint">拖曳旋轉鏡頭 · 點擊狗狗互動 · 點擊地板讓狗狗跑過去</div>
+
+  <div class="speech-bubble" id="speechBubble">
+    <div class="label">狗狗的想法 <span id="genSource" style="opacity:0.65;font-size:11px;"></span></div>
+    <div id="speechText">...</div>
+  </div>
+
+  <button class="regen-btn" id="regenBtn" type="button" style="display:none">重新生成想法</button>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    }
+  }
+  </script>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+    // ========== 核心狀態 ==========
+    let scene, camera, renderer, controls;
+    let dogGroup, groundMesh, targetMarker, contactShadow;
+    let raycaster, pointer;
+    const rig = {};
+
+    let currentEmotion = 'normal';
+    let currentEmotionScore = 50;
+    let currentEmotionReason = '初始狀態';
+    let weatherData = null;
+    let placeName = '';
+    let engine = null;
+    let modelLabel = '';
+    let isGenerating = false;
+    let isTalking = false;
+    let appReady = false;          // LLM 載入 + 暖機成功後才為 true
+    let loopsStarted = false;
+    let weatherPromise = null;
+    let bobTime = 0;
+
+    // 奔跑與抵達慶祝狀態
+    let moveTarget = null;
+    let isRunning = false;
+    let runTime = 0;
+    let celebrateTimer = 0;
+    let pointerDownPos = { x: 0, y: 0 };
+
+    const dogState = { energy: 70, playfulness: 60, sleepiness: 20, attention: 40, lastThought: '', moodNote: '' };
+
+    const interactionHistory = { petCount: 0, runCount: 0, lastInteractionTime: null, streakCount: 0, logs: [] };
+
+    const emotionMap = {
+      excited:  { emoji: '🤩', text: '超興奮',   valence: 90 },
+      sunny:    { emoji: '☀️', text: '開心',     valence: 78 },
+      cloudy:   { emoji: '☁️', text: '平靜',     valence: 55 },
+      sleepy:   { emoji: '🥱', text: '想睡覺',   valence: 38 },
+      rainy:    { emoji: '🌧️', text: '有點憂鬱', valence: 32 },
+      storm:    { emoji: '⛈️', text: '緊張',     valence: 22 },
+      cold:     { emoji: '❄️', text: '想鑽被窩', valence: 35 },
+      hot:      { emoji: '🥵', text: '熱到吐舌', valence: 45 },
+      normal:   { emoji: '🐶', text: '平常',     valence: 50 }
+    };
+
+    function formatNowTime() { return new Date().toTimeString().slice(0, 8); }
+
+    function getTimePeriodInfo() {
+      const hour = new Date().getHours();
+      if (hour >= 5 && hour < 11) return { label: '早晨', isNight: false, isLateNight: false };
+      if (hour >= 11 && hour < 17) return { label: '白天', isNight: false, isLateNight: false };
+      if (hour >= 17 && hour < 21) return { label: '傍晚', isNight: true, isLateNight: false };
+      return { label: '深夜', isNight: true, isLateNight: true };
+    }
+
+    function updateEnvironmentDisplay() {
+      document.getElementById('timePeriodDisplay').textContent = `時段：${getTimePeriodInfo().label}`;
+    }
+
+    function recordInteraction(type, detail) {
+      try {
+        const now = Date.now();
+        const elapsedSec = interactionHistory.lastInteractionTime
+          ? ((now - interactionHistory.lastInteractionTime) / 1000).toFixed(1) : null;
+
+        if (interactionHistory.lastInteractionTime && (now - interactionHistory.lastInteractionTime) < 30000) {
+          interactionHistory.streakCount += 1;
+        } else {
+          interactionHistory.streakCount = 1;
+        }
+        interactionHistory.lastInteractionTime = now;
+
+        if (type === 'pet') interactionHistory.petCount += 1;
+        if (type === 'run') interactionHistory.runCount += 1;
+
+        interactionHistory.logs.unshift({
+          time: formatNowTime(), type, detail, elapsedSec,
+          streak: interactionHistory.streakCount,
+          emotionAfter: emotionMap[currentEmotion]?.text || currentEmotion
+        });
+        if (interactionHistory.logs.length > 25) interactionHistory.logs.pop();
+        renderStatusPanel();
+      } catch (err) {
+        console.error('記錄互動失敗:', err);
+      }
+    }
+
+    function renderStatusPanel() {
+      document.getElementById('valEnergy').textContent = Math.round(dogState.energy);
+      document.getElementById('valPlay').textContent = Math.round(dogState.playfulness);
+      document.getElementById('valAttention').textContent = Math.round(dogState.attention);
+      document.getElementById('valSleep').textContent = Math.round(dogState.sleepiness);
+
+      document.getElementById('barEnergy').style.width = `${Math.round(dogState.energy)}%`;
+      document.getElementById('barPlay').style.width = `${Math.round(dogState.playfulness)}%`;
+      document.getElementById('barAttention').style.width = `${Math.round(dogState.attention)}%`;
+      document.getElementById('barSleep').style.width = `${Math.round(dogState.sleepiness)}%`;
+
+      document.getElementById('emotionScore').textContent = `(${currentEmotionScore}分)`;
+      document.getElementById('emotionReason').textContent = currentEmotionReason;
+
+      const listEl = document.getElementById('interactionLogList');
+      if (!interactionHistory.logs.length) {
+        listEl.innerHTML = '<div class="log-item" style="opacity:0.65;">尚無互動紀錄，試著點擊狗狗或地板吧！</div>';
+        return;
+      }
+      listEl.innerHTML = interactionHistory.logs.slice(0, 12).map(item => {
+        const icon = item.type === 'pet' ? '🤚' : '🏃';
+        const gapText = item.elapsedSec ? ` · 距上次 ${item.elapsedSec}s` : '';
+        return `<div class="log-item">
+          <span class="log-time">${item.time}</span>
+          <span>${icon} ${item.detail}</span>
+          <div style="opacity:0.68;font-size:10px;">情緒：${item.emotionAfter} · 連擊 ${item.streak}${gapText}</div>
+        </div>`;
+      }).join('');
+    }
+
+    function evaluateEmotion(triggerSource = '環境與狀態更新') {
+      const period = getTimePeriodInfo();
+      const temp = weatherData ? weatherData.temperature_2m : null;
+      const code = weatherData ? weatherData.weather_code : null;
+
+      let score = 50;
+      const reasons = [];
+
+      score += (dogState.playfulness - 50) * 0.35;
+      score += (dogState.attention - 50) * 0.35;
+      score += (dogState.energy - 50) * 0.2;
+      score -= (dogState.sleepiness - 30) * 0.3;
+
+      const secondsSinceLast = interactionHistory.lastInteractionTime
+        ? (Date.now() - interactionHistory.lastInteractionTime) / 1000 : 999;
+
+      if (secondsSinceLast < 12) { score += 14; reasons.push('剛與主人互動'); }
+      else if (secondsSinceLast > 90) { score -= 8; reasons.push('安靜一陣子了'); }
+
+      if (interactionHistory.streakCount >= 3 && secondsSinceLast < 25) { score += 8; reasons.push('連續互動超嗨'); }
+
+      let forcedEmotion = null;
+      if (temp !== null && temp >= 32) {
+        forcedEmotion = 'hot'; reasons.push(`氣溫 ${Math.round(temp)}°C 偏熱`);
+      } else if (temp !== null && temp <= 12) {
+        forcedEmotion = 'cold'; reasons.push(`氣溫 ${Math.round(temp)}°C 偏冷`);
+      } else if (code !== null && code >= 95) {
+        forcedEmotion = 'storm'; score -= 22; reasons.push('雷雨天氣');
+      } else if (code !== null && ((code >= 51 && code <= 67) || (code >= 80 && code <= 82))) {
+        score -= 14; reasons.push('下雨天');
+      } else if (code !== null && (code === 0 || code === 1)) {
+        score += 12; reasons.push('天氣晴朗');
+      }
+
+      if (period.isLateNight && dogState.sleepiness >= 55) { score -= 10; reasons.push('深夜想睡'); }
+      else if (period.label === '早晨' && dogState.energy >= 60) { score += 6; reasons.push('早晨有精神'); }
+
+      score = Math.max(0, Math.min(100, Math.round(score)));
+      currentEmotionScore = score;
+
+      let nextEmotion = 'normal';
+      if (forcedEmotion) nextEmotion = forcedEmotion;
+      else if (score >= 78 && (dogState.playfulness >= 65 || dogState.attention >= 65)) nextEmotion = 'excited';
+      else if (score >= 64) nextEmotion = 'sunny';
+      else if (score >= 46) {
+        if (dogState.sleepiness >= 68) { nextEmotion = 'sleepy'; reasons.push('睏意上升'); }
+        else nextEmotion = 'cloudy';
+      } else if (dogState.sleepiness >= 70 && (!code || code < 51)) {
+        nextEmotion = 'sleepy'; reasons.push('很想睡覺');
+      } else if (code !== null && ((code >= 51 && code <= 67) || (code >= 80 && code <= 82))) {
+        nextEmotion = 'rainy';
+      } else {
+        nextEmotion = score < 30 ? 'rainy' : 'sleepy';
+      }
+
+      currentEmotionReason = reasons.length ? reasons.slice(0, 2).join(' · ') : triggerSource;
+      setEmotion(nextEmotion);
+      renderStatusPanel();
+    }
+
+    function tickDogState() {
+      const period = getTimePeriodInfo();
+      dogState.energy = Math.max(10, dogState.energy - (isRunning ? 1.8 : 0.8));
+      dogState.sleepiness = Math.min(95, dogState.sleepiness + (period.isLateNight ? 1.4 : 0.6));
+      dogState.playfulness = Math.max(15, dogState.playfulness - 0.5);
+      dogState.attention = Math.max(10, dogState.attention - 1.2);
+
+      if (dogState.sleepiness > 70) dogState.moodNote = '很想睡覺';
+      else if (dogState.playfulness > 75) dogState.moodNote = '超想玩';
+      else if (dogState.energy < 30) dogState.moodNote = '有點沒精神';
+      else if (dogState.attention < 25) dogState.moodNote = '想被摸摸';
+      else dogState.moodNote = '';
+
+      updateEnvironmentDisplay();
+      evaluateEmotion('時間自然變化');
+    }
+
+    // =====================================================================
+    //  Three.js 場景
+    // =====================================================================
+    function makeRadialTexture(inner, outer, size = 256) {
+      const c = document.createElement('canvas');
+      c.width = c.height = size;
+      const g = c.getContext('2d');
+      const grad = g.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+      grad.addColorStop(0, inner);
+      grad.addColorStop(1, outer);
+      g.fillStyle = grad;
+      g.fillRect(0, 0, size, size);
+      const t = new THREE.CanvasTexture(c);
+      t.colorSpace = THREE.SRGBColorSpace;
+      return t;
+    }
+
+    function initThree() {
+      const container = document.getElementById('canvas-container');
+      scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x0f172a);
+      scene.fog = new THREE.Fog(0x0f172a, 10, 24);
+
+      camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.1, 100);
+      camera.position.set(2.9, 2.0, 5.6);
+
+      renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.05;
+      container.appendChild(renderer.domElement);
+
+      // 環境光照（柔和反射，讓眼睛與鼻子有真實高光）
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+      scene.environmentIntensity = 0.55;
+
+      controls = new OrbitControls(camera, renderer.domElement);
+      controls.target.set(0, 1.0, 0.25);
+      controls.enableDamping = true;
+      controls.dampingFactor = 0.08;
+      controls.minDistance = 2.6;
+      controls.maxDistance = 11;
+      controls.maxPolarAngle = Math.PI / 2.05;
+
+      raycaster = new THREE.Raycaster();
+      pointer = new THREE.Vector2();
+
+      scene.add(new THREE.HemisphereLight(0xcfe3ff, 0x2a2438, 0.55));
+      const dirLight = new THREE.DirectionalLight(0xfff1dc, 2.6);
+      dirLight.position.set(4, 8, 5);
+      dirLight.castShadow = true;
+      dirLight.shadow.mapSize.set(2048, 2048);
+      dirLight.shadow.camera.left = -4; dirLight.shadow.camera.right = 4;
+      dirLight.shadow.camera.top = 4; dirLight.shadow.camera.bottom = -4;
+      dirLight.shadow.camera.near = 1; dirLight.shadow.camera.far = 20;
+      dirLight.shadow.bias = -0.0004;
+      dirLight.shadow.normalBias = 0.04;
+      dirLight.shadow.radius = 4;
+      scene.add(dirLight);
+      const rim = new THREE.DirectionalLight(0x9db8ff, 1.2);
+      rim.position.set(-4, 3, -5);
+      scene.add(rim);
+
+      groundMesh = new THREE.Mesh(
+        new THREE.CircleGeometry(6.5, 64),
+        new THREE.MeshStandardMaterial({ map: makeRadialTexture('#3b4a63', '#1b2536'), roughness: 0.95 })
+      );
+      groundMesh.rotation.x = -Math.PI / 2;
+      groundMesh.receiveShadow = true;
+      scene.add(groundMesh);
+
+      // 接觸陰影（柔和落地感）
+      contactShadow = new THREE.Mesh(
+        new THREE.PlaneGeometry(2.6, 3.4),
+        new THREE.MeshBasicMaterial({
+          map: makeRadialTexture('rgba(0,0,0,0.55)', 'rgba(0,0,0,0)'),
+          transparent: true, depthWrite: false
+        })
+      );
+      contactShadow.rotation.x = -Math.PI / 2;
+      contactShadow.position.y = 0.01;
+      scene.add(contactShadow);
+
+      targetMarker = new THREE.Mesh(
+        new THREE.RingGeometry(0.18, 0.28, 32),
+        new THREE.MeshBasicMaterial({ color: 0x38bdf8, side: THREE.DoubleSide, transparent: true, opacity: 0.88 })
+      );
+      targetMarker.rotation.x = -Math.PI / 2;
+      targetMarker.position.y = 0.03;
+      targetMarker.visible = false;
+      scene.add(targetMarker);
+
+      createDog();
+      bindCanvasPointerEvents(renderer.domElement);
+
+      window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+      });
+    }
+
+    function bindCanvasPointerEvents(dom) {
+      dom.addEventListener('pointerdown', (e) => { pointerDownPos = { x: e.clientX, y: e.clientY }; });
+
+      dom.addEventListener('pointerup', (e) => {
+        if (!appReady) return;
+        const dx = e.clientX - pointerDownPos.x;
+        const dy = e.clientY - pointerDownPos.y;
+        if (Math.hypot(dx, dy) > 6) return;
+
+        const rect = dom.getBoundingClientRect();
+        pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+        pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+        raycaster.setFromCamera(pointer, camera);
+
+        if (raycaster.intersectObject(dogGroup, true).length > 0) {
+          onDogInteract();
+          return;
+        }
+
+        const groundHits = raycaster.intersectObject(groundMesh, false);
+        if (groundHits.length > 0) {
+          const hp = groundHits[0].point;
+          const maxRadius = 5.4;
+          const dist = Math.hypot(hp.x, hp.z);
+          let tx = hp.x, tz = hp.z;
+          if (dist > maxRadius) { tx = (hp.x / dist) * maxRadius; tz = (hp.z / dist) * maxRadius; }
+          startRunningTo(new THREE.Vector3(tx, 0, tz));
+        }
+      });
+    }
+
+    function startRunningTo(targetVec) {
+      moveTarget = targetVec.clone();
+      isRunning = true;
+      celebrateTimer = 0;
+
+      targetMarker.position.set(moveTarget.x, 0.03, moveTarget.z);
+      targetMarker.scale.set(1, 1, 1);
+      targetMarker.visible = true;
+
+      dogState.attention = Math.min(100, dogState.attention + 14);
+      dogState.playfulness = Math.min(100, dogState.playfulness + 12);
+      dogState.energy = Math.max(10, dogState.energy - 3);
+
+      recordInteraction('run', `跑向 (${moveTarget.x.toFixed(1)}, ${moveTarget.z.toFixed(1)})`);
+      evaluateEmotion('奔跑互動');
+    }
+
+    // =====================================================================
+    //  毛髮殼層（Shell Fur）：多層同形狀外擴網格 + 雜訊透空，營造蓬鬆毛絨感
+    // =====================================================================
+    const furNoise = (() => {
+      const N = 128;
+      const data = new Uint8Array(N * N * 4);
+      for (let i = 0; i < N * N; i++) {
+        data[i * 4]     = Math.random() * 255;  // R：毛髮密度/長度
+        data[i * 4 + 1] = Math.random() * 255;  // G：色調微差
+        data[i * 4 + 2] = Math.random() * 255;
+        data[i * 4 + 3] = 255;
+      }
+      const t = new THREE.DataTexture(data, N, N, THREE.RGBAFormat);
+      t.wrapS = t.wrapT = THREE.RepeatWrapping;
+      t.magFilter = THREE.LinearFilter;
+      t.minFilter = THREE.LinearMipmapLinearFilter;
+      t.generateMipmaps = true;
+      t.anisotropy = 4;
+      t.needsUpdate = true;
+      return t;
+    })();
+
+    function furMaterial(color, shell, len, rep) {
+      const m = new THREE.MeshStandardMaterial({ color, roughness: 0.88, metalness: 0 });
+      const U = {
+        uShell: { value: shell },
+        uLen: { value: len },
+        uRep: { value: new THREE.Vector2(rep[0], rep[1]) },
+        uNoise: { value: furNoise }
+      };
+      m.onBeforeCompile = (sh) => {
+        Object.assign(sh.uniforms, U);
+        sh.vertexShader = sh.vertexShader
+          .replace('#include <common>', '#include <common>\nuniform float uShell;\nuniform float uLen;\nvarying vec2 vFurUv;')
+          .replace('#include <begin_vertex>',
+            '#include <begin_vertex>\nvFurUv = uv;\ntransformed += normalize(objectNormal) * uLen * uShell;');
+        sh.fragmentShader = sh.fragmentShader
+          .replace('#include <common>', '#include <common>\nuniform float uShell;\nuniform vec2 uRep;\nuniform sampler2D uNoise;\nvarying vec2 vFurUv;')
+          .replace('#include <color_fragment>', `#include <color_fragment>
+            vec4 fn = texture2D(uNoise, vFurUv * uRep);
+            if (uShell > 0.0 && fn.r < uShell * 0.95 + 0.03) discard;
+            diffuseColor.rgb *= mix(0.5, 1.06, uShell) * (0.88 + 0.24 * fn.g);`);
+      };
+      m.customProgramCacheKey = () => 'shell-fur-v1';
+      return m;
+    }
+
+    const noRaycast = () => {};
+
+    function furPart(geo, color, { shells = 10, len = 0.03, rep = [5, 3], cast = true } = {}) {
+      const base = new THREE.Mesh(geo, furMaterial(color, 0, len, rep));
+      base.castShadow = cast;
+      base.receiveShadow = true;
+      for (let i = 1; i <= shells; i++) {
+        const s = new THREE.Mesh(geo, furMaterial(color, i / shells, len, rep));
+        s.raycast = noRaycast;
+        s.receiveShadow = true;
+        base.add(s);
+      }
+      return base;
+    }
+
+    const ell = (sx, sy, sz, ws = 40, hs = 28) => {
+      const g = new THREE.SphereGeometry(1, ws, hs);
+      g.scale(sx, sy, sz);
+      return g;
+    };
+
+    // =====================================================================
+    //  狗狗模型（黃金獵犬幼犬）
+    // =====================================================================
+    function createDog() {
+      dogGroup = new THREE.Group();
+      scene.add(dogGroup);
+      const root = new THREE.Group();
+      dogGroup.add(root);
+      rig.root = root;
+
+      const GOLD = 0xeeb85f, GOLD_D = 0xcf9340, CREAM = 0xfae3b6;
+      const add = (parent, geo, color, pos, opt) => {
+        const m = furPart(geo, color, opt);
+        m.position.set(pos[0], pos[1], pos[2]);
+        parent.add(m);
+        return m;
+      };
+
+      // ---- 軀幹 ----
+      rig.body  = add(root, ell(0.62, 0.52, 0.86), GOLD, [0, 0.93, -0.02], { shells: 14, len: 0.04, rep: [7, 4] });
+      rig.chest = add(root, ell(0.45, 0.46, 0.40), CREAM, [0, 0.86, 0.52], { shells: 12, len: 0.04, rep: [4, 3] });
+      add(root, ell(0.56, 0.52, 0.50), GOLD, [0, 0.94, -0.52], { shells: 12, len: 0.04, rep: [6, 3] });
+      add(root, ell(0.38, 0.42, 0.38), GOLD, [0, 1.28, 0.66], { shells: 10, len: 0.035, rep: [4, 3] });
+
+      // ---- 項圈 + 名牌 ----
+      const collarMat = new THREE.MeshStandardMaterial({ color: 0xd1332b, roughness: 0.45 });
+      const collar = new THREE.Mesh(new THREE.TorusGeometry(0.40, 0.05, 14, 48), collarMat);
+      collar.position.set(0, 1.30, 0.68);
+      collar.rotation.x = -0.96;
+      collar.castShadow = true;
+      root.add(collar);
+      const tag = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.065, 0.065, 0.015, 24),
+        new THREE.MeshStandardMaterial({ color: 0xffc83d, metalness: 0.9, roughness: 0.25 })
+      );
+      tag.rotation.x = Math.PI / 2;
+      tag.position.set(0, 1.07, 1.03);
+      tag.castShadow = true;
+      root.add(tag);
+
+      // ---- 頭部 ----
+      const headPivot = new THREE.Group();
+      headPivot.position.set(0, 1.52, 0.9);
+      root.add(headPivot);
+      rig.head = headPivot;
+
+      add(headPivot, ell(0.52, 0.48, 0.50), GOLD, [0, 0, 0], { shells: 12, len: 0.03, rep: [6, 4] });
+      add(headPivot, ell(0.17, 0.17, 0.30), GOLD, [0, 0.0, 0.38], { shells: 8, len: 0.02, rep: [3, 3] });
+      const muzzleGeo = ell(0.24, 0.20, 0.30);
+      add(headPivot, muzzleGeo, CREAM, [0, -0.14, 0.40], { shells: 4, len: 0.008, rep: [3, 3] });
+
+      // 鼻子
+      const noseMat = new THREE.MeshPhysicalMaterial({ color: 0x141414, roughness: 0.28, clearcoat: 1, clearcoatRoughness: 0.15 });
+      const nose = new THREE.Mesh(ell(0.10, 0.075, 0.07, 28, 20), noseMat);
+      nose.position.set(0, -0.06, 0.69);
+      nose.castShadow = true;
+      headPivot.add(nose);
+      const nostrilMat = new THREE.MeshBasicMaterial({ color: 0x000000 });
+      [-1, 1].forEach(s => {
+        const n = new THREE.Mesh(ell(0.022, 0.014, 0.012, 10, 8), nostrilMat);
+        n.position.set(s * 0.04, -0.075, 0.755);
+        headPivot.add(n);
+      });
+
+      // 嘴線（沿口鼻橢球表面的微笑曲線）
+      const muzzleZ = (x, y) => 0.40 + 0.30 * Math.sqrt(Math.max(0.0001, 1 - (x / 0.24) ** 2 - ((y + 0.14) / 0.20) ** 2));
+      const smilePts = (sgn) => [
+        [0, -0.115], [0, -0.17], [sgn * 0.06, -0.215], [sgn * 0.13, -0.225], [sgn * 0.19, -0.185], [sgn * 0.215, -0.15]
+      ].map(([x, y]) => new THREE.Vector3(x, y, muzzleZ(x, y) + 0.012));
+      const lineMat = new THREE.MeshStandardMaterial({ color: 0x4a2a18, roughness: 0.6 });
+      [-1, 1].forEach(sgn => {
+        const tube = new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(smilePts(sgn)), 20, 0.0075, 6), lineMat);
+        headPivot.add(tube);
+      });
+
+      // 口腔 + 下顎 + 舌頭
+      const cavity = new THREE.Mesh(ell(0.14, 0.08, 0.22, 20, 14), new THREE.MeshStandardMaterial({ color: 0x4a0f1c, roughness: 0.6 }));
+      cavity.position.set(0, -0.2, 0.3);
+      headPivot.add(cavity);
+
+      const jaw = new THREE.Group();
+      jaw.position.set(0, -0.2, 0.12);
+      headPivot.add(jaw);
+      rig.jaw = jaw;
+      const jawGeo = ell(0.15, 0.07, 0.24, 24, 16);
+      jawGeo.translate(0, -0.05, 0.2);
+      const jawMesh = new THREE.Mesh(jawGeo, new THREE.MeshStandardMaterial({ color: CREAM, roughness: 0.8 }));
+      jawMesh.castShadow = true;
+      jaw.add(jawMesh);
+
+      const tongueGeo = ell(0.07, 0.022, 0.15, 20, 12);
+      tongueGeo.translate(0, 0, 0.15);
+      const tongue = new THREE.Mesh(tongueGeo, new THREE.MeshStandardMaterial({ color: 0xff7a98, roughness: 0.38 }));
+      tongue.position.set(0, -0.06, 0.22);
+      tongue.rotation.x = 0.45;
+      tongue.castShadow = true;
+      jaw.add(tongue);
+      rig.tongue = tongue;
+
+      // 眼睛（深色亮眼 + 眼瞼圈 + 雙高光）
+      const eyeBallMat = new THREE.MeshPhysicalMaterial({ color: 0x2b1409, roughness: 0.08, clearcoat: 1, clearcoatRoughness: 0.03 });
+      const pupilMat = new THREE.MeshPhysicalMaterial({ color: 0x050505, roughness: 0.05, clearcoat: 1 });
+      const glintMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+      const rimMat = new THREE.MeshStandardMaterial({ color: 0x2a1a10, roughness: 0.6 });
+      rig.eyes = [];
+      rig.brows = [];
+      [-1, 1].forEach(s => {
+        const eye = new THREE.Group();
+        eye.position.set(s * 0.2, 0.1, 0.42);
+        eye.rotation.y = s * 0.28;
+        const ball = new THREE.Mesh(new THREE.SphereGeometry(0.1, 32, 24), eyeBallMat);
+        eye.add(ball);
+        const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.066, 24, 18), pupilMat);
+        pupil.position.z = 0.03;
+        eye.add(pupil);
+        const g1 = new THREE.Mesh(new THREE.SphereGeometry(0.026, 12, 10), glintMat);
+        g1.position.set(0.035, 0.04, 0.085);
+        eye.add(g1);
+        const g2 = new THREE.Mesh(new THREE.SphereGeometry(0.012, 10, 8), glintMat);
+        g2.position.set(-0.03, -0.03, 0.092);
+        eye.add(g2);
+        const rim = new THREE.Mesh(new THREE.TorusGeometry(0.097, 0.014, 8, 28), rimMat);
+        rim.position.z = 0.0;
+        eye.add(rim);
+        headPivot.add(eye);
+        rig.eyes.push(eye);
+
+        // 眉點（小狗招牌可愛元素）
+        const brow = new THREE.Mesh(ell(0.055, 0.032, 0.035, 14, 10), new THREE.MeshStandardMaterial({ color: 0xfff0cf, roughness: 0.9 }));
+        brow.position.set(s * 0.2, 0.265, 0.385);
+        brow.rotation.y = s * 0.3;
+        headPivot.add(brow);
+        brow.userData.side = s;
+        brow.userData.baseY = brow.position.y;
+        rig.brows.push(brow);
+      });
+
+      // 垂耳
+      rig.ears = [];
+      [-1, 1].forEach(s => {
+        const pivot = new THREE.Group();
+        pivot.position.set(s * 0.37, 0.3, -0.02);
+        headPivot.add(pivot);
+        const eg = ell(0.085, 0.31, 0.21, 24, 18);
+        eg.translate(0, -0.27, 0);
+        const ear = furPart(eg, GOLD_D, { shells: 8, len: 0.025, rep: [3, 3] });
+        pivot.add(ear);
+        pivot.userData.side = s;
+        rig.ears.push(pivot);
+      });
+
+      // ---- 四肢 ----
+      const makeLeg = (x, z, front) => {
+        const pv = new THREE.Group();
+        pv.position.set(x, 0.74, z);
+        root.add(pv);
+        add(pv, front ? ell(0.2, 0.28, 0.28) : ell(0.27, 0.36, 0.38), GOLD, [0, -0.05, 0], { shells: 8, len: 0.03, rep: [3, 3] });
+        add(pv, new THREE.CapsuleGeometry(0.1, 0.42, 6, 14), GOLD, [0, -0.35, 0], { shells: 8, len: 0.025, rep: [3, 4] });
+        add(pv, ell(0.125, 0.075, 0.17), CREAM, [0, -0.672, 0.045], { shells: 5, len: 0.012, rep: [2, 2] });
+        const toeMat = new THREE.MeshStandardMaterial({ color: 0xf3d2a0, roughness: 0.8 });
+        [-0.05, 0, 0.05].forEach(tx => {
+          const toe = new THREE.Mesh(new THREE.SphereGeometry(0.036, 12, 10), toeMat);
+          toe.position.set(tx, -0.69, 0.195 - Math.abs(tx) * 0.4);
+          toe.scale.set(1, 0.8, 1);
+          pv.add(toe);
+        });
+        return pv;
+      };
+      rig.legs = [
+        makeLeg(-0.27, 0.50, true),
+        makeLeg(0.27, 0.50, true),
+        makeLeg(-0.34, -0.50, false),
+        makeLeg(0.34, -0.50, false)
+      ];
+
+      // ---- 尾巴（四節鏈，羽毛狀長毛） ----
+      const tailBase = new THREE.Group();
+      tailBase.position.set(0, 1.0, -0.98);
+      root.add(tailBase);
+      rig.tailBase = tailBase;
+      rig.tailSegs = [];
+      let parent = tailBase;
+      const radii = [0.11, 0.095, 0.08, 0.06];
+      const L = 0.2;
+      radii.forEach((r, i) => {
+        const g = new THREE.Group();
+        g.position.z = i === 0 ? 0 : -(L + r * 1.1);
+        parent.add(g);
+        const geo = new THREE.CapsuleGeometry(r, L, 6, 12);
+        geo.rotateX(Math.PI / 2);
+        geo.translate(0, 0, -(L / 2 + r));
+        const seg = furPart(geo, i === 3 ? CREAM : GOLD, { shells: 8, len: 0.05, rep: [3, 3] });
+        g.add(seg);
+        rig.tailSegs.push(g);
+        parent = g;
+      });
+
+      rig.tmpV = new THREE.Vector3();
+      setEmotion('normal');
+    }
+
+    // =====================================================================
+    //  情緒 → 姿態目標（平滑過渡）
+    // =====================================================================
+    const POSE_DEFAULT = { earDroop: 0.45, tailBase: 0.4, tailCurl: -0.1, headPitch: 0, tongue: 0, brow: 0, eye: 1, wagSpeed: 5, wagAmp: 0.35, shiver: 0, pant: 0 };
+    const POSES = {
+      excited: { earDroop: 0.1, tailBase: 0.95, tailCurl: 0.12, headPitch: -0.05, tongue: 1, brow: 0.6, eye: 1.05, wagSpeed: 17, wagAmp: 0.75, pant: 0.8 },
+      sunny:   { earDroop: 0.25, tailBase: 0.75, tailCurl: 0.05, headPitch: -0.03, tongue: 0.7, brow: 0.35, wagSpeed: 11, wagAmp: 0.6, pant: 0.3 },
+      cloudy:  { },
+      sleepy:  { earDroop: 0.9, tailBase: 0.15, tailCurl: -0.2, headPitch: 0.32, brow: -0.2, eye: 0.3, wagSpeed: 2, wagAmp: 0.1 },
+      rainy:   { earDroop: 0.95, tailBase: 0.1, tailCurl: -0.3, headPitch: 0.2, brow: -0.8, eye: 0.85, wagSpeed: 3, wagAmp: 0.15 },
+      storm:   { earDroop: 0.8, tailBase: -0.1, tailCurl: -0.4, headPitch: 0.12, brow: -1, eye: 1.15, wagSpeed: 2, wagAmp: 0.08, shiver: 1 },
+      cold:    { earDroop: 0.85, tailBase: -0.05, tailCurl: -0.4, headPitch: 0.2, brow: -0.5, eye: 0.65, wagSpeed: 2, wagAmp: 0.08, shiver: 1 },
+      hot:     { earDroop: 0.6, tailBase: 0.3, tailCurl: -0.1, headPitch: 0.05, tongue: 1, brow: -0.1, eye: 0.75, wagSpeed: 4, wagAmp: 0.25, pant: 1.4 },
+      normal:  { }
+    };
+    const pose = { ...POSE_DEFAULT };
+    let poseTarget = { ...POSE_DEFAULT };
+    let blinkTimer = 2.5, blinkT = 0;
+    let lookYaw = 0, lookPitch = 0;
+
+    function setEmotion(emotion) {
+      currentEmotion = emotion;
+      const info = emotionMap[emotion] || emotionMap.normal;
+      document.getElementById('emotionEmoji').textContent = info.emoji;
+      document.getElementById('emotionText').textContent = info.text;
+      document.getElementById('emotionScore').textContent = `(${currentEmotionScore}分)`;
+      poseTarget = { ...POSE_DEFAULT, ...(POSES[emotion] || {}) };
+    }
+
+    function animateDog(dt, t) {
+      if (!rig.root) return;
+      const k = 1 - Math.exp(-5 * dt);
+      for (const key in pose) pose[key] += (poseTarget[key] - pose[key]) * k;
+
+      // 呼吸與喘氣
+      const breathRate = 1.8 + pose.pant * 5;
+      const breath = Math.sin(t * breathRate);
+      rig.body.scale.y = 1 + breath * (0.012 + pose.pant * 0.012);
+      rig.chest.scale.setScalar(1 + breath * (0.015 + pose.pant * 0.02));
+
+      // 發抖
+      rig.root.rotation.z = Math.sin(t * 48) * 0.014 * pose.shiver;
+      rig.root.position.x = Math.sin(t * 52) * 0.008 * pose.shiver;
+
+      // 眨眼
+      blinkTimer -= dt;
+      if (blinkTimer <= 0) { blinkT = 0.16; blinkTimer = 2.2 + Math.random() * 3.5; }
+      let blink = 0;
+      if (blinkT > 0) { blinkT -= dt; blink = Math.sin(Math.max(0, blinkT) / 0.16 * Math.PI); }
+      const eyeY = Math.max(0.06, Math.min(1.1, pose.eye) * (1 - blink * 0.95));
+      rig.eyes.forEach(e => e.scale.set(1, eyeY, 1));
+
+      // 眉毛（上揚 = 開心 / 下垂內八 = 擔心）
+      rig.brows.forEach(b => {
+        const s = b.userData.side;
+        b.position.y = b.userData.baseY + pose.brow * 0.025;
+        b.rotation.z = -s * pose.brow * 0.45 * -1;
+      });
+
+      // 視線：頭部看向鏡頭（跑步時看前方）
+      let yawT = 0, pitchT = 0;
+      if (!isRunning) {
+        rig.tmpV.copy(camera.position);
+        dogGroup.worldToLocal(rig.tmpV);
+        const dx = rig.tmpV.x, dz = rig.tmpV.z - 0.9;
+        const hz = Math.hypot(dx, dz);
+        yawT = THREE.MathUtils.clamp(Math.atan2(dx, dz), -0.8, 0.8) * 0.6;
+        pitchT = THREE.MathUtils.clamp(-Math.atan2(rig.tmpV.y - 1.5, hz), -0.35, 0.35) * 0.5;
+      }
+      lookYaw += (yawT - lookYaw) * k;
+      lookPitch += (pitchT - lookPitch) * k;
+
+      const curious = (dogState.attention > 55 && !isRunning) ? Math.sin(t * 0.45) * 0.14 : 0;
+      const talkBob = isTalking ? Math.sin(t * 15) * 0.03 : 0;
+      rig.head.rotation.set(
+        pose.headPitch + lookPitch + talkBob + (isRunning ? Math.abs(Math.sin(runTime)) * 0.06 : 0),
+        lookYaw + Math.sin(t * 0.7) * 0.04,
+        curious
+      );
+
+      // 嘴巴 / 舌頭
+      const pantPulse = pose.pant > 0.05 ? (Math.sin(t * (9 + pose.pant * 4)) * 0.5 + 0.5) : 0;
+      const talk = isTalking ? Math.abs(Math.sin(t * 14)) : 0;
+      rig.jaw.rotation.x = pose.tongue * 0.1 + pantPulse * 0.1 * pose.pant + talk * 0.2;
+      const tl = pose.tongue * (0.85 + pantPulse * 0.25 * Math.min(1, pose.pant));
+      rig.tongue.visible = tl > 0.05 || talk > 0.2;
+      rig.tongue.scale.set(1, 1, Math.max(0.05, tl, talk * 0.5));
+
+      // 耳朵：愈開心愈外翻，愈難過愈貼頭；跑步時甩動
+      const flap = isRunning ? Math.sin(runTime * 1.0 + 1) * 0.28 : Math.sin(t * 1.3) * 0.02;
+      rig.ears.forEach(p => {
+        const s = p.userData.side;
+        p.rotation.z = s * THREE.MathUtils.lerp(0.62, 0.1, pose.earDroop);
+        p.rotation.x = THREE.MathUtils.lerp(-0.12, 0.28, pose.earDroop) + flap * (1 - pose.earDroop * 0.4);
+      });
+
+      // 尾巴
+      rig.tailBase.rotation.x = pose.tailBase;
+      rig.tailSegs.forEach((seg, i) => {
+        seg.rotation.y = Math.sin(t * pose.wagSpeed - i * 0.8) * pose.wagAmp * (0.45 + i * 0.2);
+        if (i > 0) seg.rotation.x = pose.tailCurl;
+      });
+      rig.tailBase.rotation.y = Math.sin(t * pose.wagSpeed) * pose.wagAmp * 0.35;
+    }
+
+    function updateMovement(dt) {
+      if (!dogGroup) return;
+
+      if (targetMarker.visible) {
+        const pulse = 1 + Math.sin(bobTime * 4) * 0.15;
+        targetMarker.scale.set(pulse, pulse, 1);
+      }
+
+      if (isRunning && moveTarget) {
+        runTime += dt * 15;
+        const toTarget = new THREE.Vector3().subVectors(moveTarget, dogGroup.position);
+        toTarget.y = 0;
+        const dist = toTarget.length();
+        const speed = currentEmotion === 'excited' ? 5.6 : 4.2;
+
+        if (dist > 0.12) {
+          toTarget.normalize();
+          const step = Math.min(dist, speed * dt);
+          dogGroup.position.x += toTarget.x * step;
+          dogGroup.position.z += toTarget.z * step;
+
+          // 平滑轉身
+          const targetYaw = Math.atan2(toTarget.x, toTarget.z);
+          let dy = targetYaw - dogGroup.rotation.y;
+          dy = Math.atan2(Math.sin(dy), Math.cos(dy));
+          dogGroup.rotation.y += dy * Math.min(1, dt * 12);
+
+          dogGroup.position.y = Math.abs(Math.sin(runTime)) * 0.1;
+          const sw = Math.sin(runTime) * 0.7;
+          rig.legs[0].rotation.x = sw;
+          rig.legs[1].rotation.x = -sw;
+          rig.legs[2].rotation.x = -sw;
+          rig.legs[3].rotation.x = sw;
+          rig.root.rotation.x = Math.sin(runTime * 2) * 0.03;
+        } else {
+          dogGroup.position.x = moveTarget.x;
+          dogGroup.position.z = moveTarget.z;
+          isRunning = false;
+          moveTarget = null;
+          targetMarker.visible = false;
+          celebrateTimer = 1.1;
+          if (!isGenerating && appReady) generateThought('剛跑到指定地板位置');
+        }
+      } else {
+        const k = Math.min(1, dt * 10);
+        rig.legs.forEach(l => { l.rotation.x += (0 - l.rotation.x) * k; });
+        rig.root.rotation.x += (0 - rig.root.rotation.x) * k;
+
+        let hopY = 0;
+        if (celebrateTimer > 0) {
+          celebrateTimer = Math.max(0, celebrateTimer - dt);
+          hopY += Math.abs(Math.sin(celebrateTimer * 12)) * 0.18;
+        }
+        dogGroup.position.y = hopY;
+      }
+
+      contactShadow.position.x = dogGroup.position.x;
+      contactShadow.position.z = dogGroup.position.z;
+      contactShadow.rotation.z = -dogGroup.rotation.y;
+      const sh = 1 - dogGroup.position.y * 1.5;
+      contactShadow.scale.set(sh, sh, sh);
+    }
+
+    let lastFrameTime = performance.now();
+    function animate(now = performance.now()) {
+      requestAnimationFrame(animate);
+      const dt = Math.min(0.05, (now - lastFrameTime) / 1000);
+      lastFrameTime = now;
+      bobTime += 0.03;
+
+      updateMovement(dt);
+      animateDog(dt, now / 1000);
+      controls.update();
+      renderer.render(scene, camera);
+    }
+
+    // =====================================================================
+    //  天氣與地理位置
+    // =====================================================================
+    function weatherCodeToText(code) {
+      const map = {
+        0:'晴朗',1:'大致晴朗',2:'多雲',3:'陰天',
+        45:'有霧',51:'毛毛雨',61:'小雨',63:'中雨',65:'大雨',
+        80:'陣雨',95:'雷雨',96:'雷雨冰雹'
+      };
+      return map[code] || '天氣' + code;
+    }
+
+    // 天氣僅影響環境數值；無法取得時使用預設值（與 LLM 無關，不會阻擋載入）
+    function setDefaultWeather(labelText) {
+      weatherData = { temperature_2m: 24, weather_code: 1, wind_speed_10m: 8 };
+      if (!placeName) placeName = '高雄';
+      document.getElementById('tempDisplay').textContent = '24°';
+      document.getElementById('placeDisplay').textContent = placeName;
+      document.getElementById('descDisplay').textContent = labelText;
+    }
+
+    function loadWeather() {
+      updateEnvironmentDisplay();
+      return new Promise((resolve) => {
+        if (!navigator.geolocation) {
+          setDefaultWeather('預設天氣（無定位）');
+          evaluateEmotion('無定位資料');
+          resolve();
+          return;
+        }
+
+        const geoTimer = setTimeout(() => {
+          if (!weatherData) {
+            setDefaultWeather('預設天氣（定位逾時）');
+            evaluateEmotion('定位逾時');
+          }
+          resolve();
+        }, 4500);
+
+        navigator.geolocation.getCurrentPosition(async (pos) => {
+          clearTimeout(geoTimer);
+          const lat = pos.coords.latitude;
+          const lon = pos.coords.longitude;
+          try {
+            const wRes = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code,wind_speed_10m&timezone=auto`);
+            const wData = await wRes.json();
+            weatherData = wData.current;
+            try {
+              const gRes = await fetch(`https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lon}&localityLanguage=zh`);
+              const gData = await gRes.json();
+              placeName = gData.city || gData.locality || gData.principalSubdivision || '這裡';
+            } catch (e) { placeName = '這裡'; }
+
+            document.getElementById('tempDisplay').textContent = Math.round(weatherData.temperature_2m) + '°';
+            document.getElementById('placeDisplay').textContent = placeName;
+            document.getElementById('descDisplay').textContent = weatherCodeToText(weatherData.weather_code);
+            evaluateEmotion('天氣更新');
+          } catch (e) {
+            setDefaultWeather('預設天氣（讀取失敗）');
+            evaluateEmotion('天氣讀取失敗');
+          }
+          resolve();
+        }, () => {
+          clearTimeout(geoTimer);
+          setDefaultWeather('預設天氣（未授權定位）');
+          evaluateEmotion('定位未授權');
+          resolve();
+        }, { timeout: 4000, maximumAge: 300000 });
+      });
+    }
+
+    // =====================================================================
+    //  WebLLM：嚴格載入流程（沒有保底模式；任一步驟失敗就停在載入畫面並可重試）
+    // =====================================================================
+    const WEBLLM_VERSION = '0.2.89';
+    const WEBLLM_URLS = [
+      `https://esm.run/@mlc-ai/web-llm@${WEBLLM_VERSION}`,
+      `https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@${WEBLLM_VERSION}/+esm`,
+      `https://esm.sh/@mlc-ai/web-llm@${WEBLLM_VERSION}`
+    ];
+    // 有 shader-f16 用 q4f16（較小較快），否則用 q4f32
+    const MODEL_F16 = 'Qwen3-0.6B-q4f16_1-MLC';
+    const MODEL_F32 = 'Qwen3-0.6B-q4f32_1-MLC';
+
+    const STEPS = ['檢查 WebGPU', '載入 WebLLM 函式庫', '下載並編譯模型', '模型暖機測試', '取得天氣'];
+    class BootError extends Error {}
+
+    function buildSteps() {
+      document.getElementById('stepList').innerHTML = STEPS.map((s, i) =>
+        `<li id="step${i}"><span class="ico">○</span><span>${s}</span><span class="note"></span></li>`).join('');
+    }
+    function setStep(i, state, note = '') {
+      const li = document.getElementById('step' + i);
+      if (!li) return;
+      li.className = state;
+      li.querySelector('.ico').textContent = { active: '⏳', done: '✅', error: '❌' }[state] || '○';
+      li.querySelector('.note').textContent = note;
+    }
+    function setProgress(p, text, detail) {
+      if (typeof p === 'number') document.getElementById('progressFill').style.width = Math.max(0, Math.min(100, Math.round(p * 100))) + '%';
+      if (text) document.getElementById('loadText').textContent = text;
+      if (detail !== undefined) document.getElementById('loadDetail').textContent = detail;
+    }
+    function showError(err) {
+      console.error('LLM 載入失敗：', err);
+      const msg = err instanceof BootError ? err.message : `載入失敗：${err?.message || err}`;
+      document.getElementById('errorMsg').textContent = msg;
+      document.getElementById('errorBox').hidden = false;
+      document.getElementById('llmStatus').textContent = '❌ LLM 未載入';
+      setProgress(null, 'LLM 載入失敗，無法進入', '');
+    }
+
+    async function importWebLLM() {
+      let lastErr = null;
+      for (const url of WEBLLM_URLS) {
+        try {
+          const mod = await import(/* @vite-ignore */ url);
+          if (mod && mod.CreateMLCEngine && mod.prebuiltAppConfig) return mod;
+          lastErr = new Error('模組內容不完整：' + url);
+        } catch (e) {
+          lastErr = e;
+          console.warn('WebLLM 載入失敗，改試下一個 CDN：', url, e);
+        }
+      }
+      throw new BootError('無法從 CDN 載入 WebLLM 函式庫，請檢查網路連線後重試。（' + (lastErr?.message || '') + '）');
+    }
+
+    async function bootLLM() {
+      // 1. WebGPU
+      setStep(0, 'active');
+      if (!navigator.gpu) {
+        setStep(0, 'error');
+        throw new BootError('此瀏覽器或環境不支援 WebGPU，LLM 無法運作。請使用桌面版 Chrome / Edge 113 以上（或支援 WebGPU 的瀏覽器），並以 https 或 http://localhost 開啟；嵌入式預覽（iframe）通常會停用 WebGPU。');
+      }
+      let adapter = null;
+      try { adapter = await navigator.gpu.requestAdapter(); } catch (e) { /* 下方統一處理 */ }
+      if (!adapter) {
+        setStep(0, 'error');
+        throw new BootError('找不到可用的 GPU 介面卡（WebGPU adapter）。請確認瀏覽器已啟用硬體加速、顯示卡驅動為最新，然後重試。');
+      }
+      const hasF16 = adapter.features.has('shader-f16');
+      setStep(0, 'done', hasF16 ? 'f16 支援' : '僅 f32');
+
+      // 2. 函式庫
+      setStep(1, 'active');
+      setProgress(0.02, '正在載入 WebLLM 函式庫...', '');
+      const webllm = await importWebLLM();
+      setStep(1, 'done', 'v' + WEBLLM_VERSION);
+
+      // 3. 模型
+      const available = new Set(webllm.prebuiltAppConfig.model_list.map(m => m.model_id));
+      const modelId = [hasF16 ? MODEL_F16 : null, MODEL_F32].filter(Boolean).find(id => available.has(id));
+      if (!modelId) throw new BootError(`WebLLM ${WEBLLM_VERSION} 的內建模型清單中找不到 ${MODEL_F16} / ${MODEL_F32}。`);
+      modelLabel = modelId.replace('-MLC', '');
+
+      setStep(2, 'active', modelLabel);
+      const t0 = performance.now();
+      const appConfig = {
+        ...webllm.prebuiltAppConfig,
+        // Cache API 不可用（例如 file:// 開啟）時改用 IndexedDB 快取
+        cacheBackend: ('caches' in window) ? 'cache' : 'indexeddb'
+      };
+      if (engine) { try { await engine.unload(); } catch (e) {} engine = null; }
+      try {
+        engine = await webllm.CreateMLCEngine(modelId, {
+          appConfig,
+          initProgressCallback: (p) => {
+            const sec = Math.round((performance.now() - t0) / 1000);
+            setProgress(typeof p.progress === 'number' ? 0.05 + p.progress * 0.9 : null,
+              `載入模型中 ${Math.round((p.progress || 0) * 100)}%（已耗時 ${sec} 秒）`,
+              p.text || '');
+          }
+        });
+      } catch (e) {
+        setStep(2, 'error');
+        engine = null;
+        throw new BootError('模型下載或編譯失敗：' + (e?.message || e));
+      }
+      setStep(2, 'done');
+
+      // 4. 暖機：真的跑一次生成，確認模型可以回覆
+      setStep(3, 'active');
+      setProgress(0.97, '模型暖機測試中...', '');
+      try {
+        const r = await engine.chat.completions.create({
+          messages: [{ role: 'user', content: '用一個字回答：汪' }],
+          max_tokens: 16, temperature: 0.3
+        });
+        const out = r.choices?.[0]?.message?.content;
+        if (typeof out !== 'string') throw new Error('模型沒有回傳文字');
+      } catch (e) {
+        setStep(3, 'error');
+        throw new BootError('模型已載入但暖機生成失敗：' + (e?.message || e));
+      }
+      setStep(3, 'done');
+      document.getElementById('llmStatus').textContent = `✅ ${modelLabel} 運行中`;
+    }
+
+    async function runBoot() {
+      document.getElementById('errorBox').hidden = true;
+      document.getElementById('progressFill').style.width = '0%';
+      for (let i = 0; i < STEPS.length; i++) if (i !== 4) setStep(i, '');
+      document.getElementById('llmStatus').textContent = 'LLM 載入中...';
+
+      // 天氣只啟動一次，與 LLM 並行
+      if (!weatherPromise) {
+        setStep(4, 'active');
+        weatherPromise = loadWeather().then(() => setStep(4, 'done', weatherData ? `${Math.round(weatherData.temperature_2m)}°` : ''));
+      }
+
+      try {
+        await bootLLM();
+        await weatherPromise;
+      } catch (e) {
+        showError(e);
+        return;
+      }
+      enterApp();
+    }
+
+    function enterApp() {
+      appReady = true;
+      setProgress(1, '載入完成！', '');
+      const ov = document.getElementById('loading');
+      ov.classList.add('fade');
+      setTimeout(() => ov.classList.add('hide'), 520);
+      document.getElementById('regenBtn').style.display = 'block';
+      document.getElementById('speechBubble').classList.add('show');
+
+      generateThought('剛醒來看到環境');
+
+      if (!loopsStarted) {
+        loopsStarted = true;
+        setInterval(() => { if (appReady && !isGenerating) generateThought('定時觀察環境與心情'); }, 40000);
+        setInterval(tickDogState, 15000);
+      }
+    }
+
+    function buildInteractionSummary() {
+      const total = interactionHistory.petCount + interactionHistory.runCount;
+      if (total === 0) return '目前還沒有互動紀錄';
+      const recent = interactionHistory.logs.slice(0, 3).map(l => `${l.time} ${l.detail}`).join('；');
+      return `累積互動 ${total} 次（點擊狗狗 ${interactionHistory.petCount} 次、跑去指定地板 ${interactionHistory.runCount} 次），最近：${recent}`;
+    }
+
+    function cleanLLMText(raw) {
+      let text = (raw || '');
+      text = text.replace(/<think>[\s\S]*?<\/think>/gi, '');
+      text = text.replace(/<think>[\s\S]*/gi, '');
+      text = text.replace(/<\/?think>/gi, '');
+      text = text.replace(/好的[，,]?\s*(用戶|使用者)?需要.*?[。！\n]/g, '');
+      text = text.replace(/首先[，,].*?[。！\n]/g, '');
+      text = text.trim();
+
+      if (text.length > 45) {
+        const parts = text.split(/[。！？\n]/).filter(s => s.trim().length > 1);
+        if (parts.length) text = parts[parts.length - 1].trim();
+      }
+      return text;
+    }
+
+    // 狗狗想法：只使用 LLM，沒有預設語料。失敗時如實顯示錯誤，可按「重新生成想法」
+    async function generateThought(contextHint = '') {
+      if (isGenerating || !engine) return;
+      isGenerating = true;
+      isTalking = true;
+
+      const speechText = document.getElementById('speechText');
+      const genSource = document.getElementById('genSource');
+      document.getElementById('speechBubble').classList.add('show');
+      speechText.textContent = '思考中...';
+      genSource.textContent = '';
+
+      const temp = weatherData ? Math.round(weatherData.temperature_2m) : '?';
+      const weatherDesc = weatherData ? weatherCodeToText(weatherData.weather_code) : '未知';
+      const period = getTimePeriodInfo();
+      const emotionText = emotionMap[currentEmotion]?.text || '平常';
+
+      const stateDesc = [];
+      if (dogState.moodNote) stateDesc.push(dogState.moodNote);
+      stateDesc.push(`精力${Math.round(dogState.energy)}`, `想玩${Math.round(dogState.playfulness)}`,
+        `睏意${Math.round(dogState.sleepiness)}`, `關注度${Math.round(dogState.attention)}`);
+
+      const systemPrompt = `你是一隻黃金獵犬小狗。用第一人稱、短、自然、可愛的語氣說出當下想法。只輸出 1~2 句中文，不超過 35 字。不要思考過程、不要分析、不要標籤。每次想法要有變化，不要重複上一句。`;
+      const userPrompt = `環境：${placeName || '這裡'}，${period.label}，天氣${weatherDesc}，${temp}度
+目前情緒：${emotionText}（${currentEmotionScore}分，原因：${currentEmotionReason}）
+內在狀態：${stateDesc.join('，')}
+互動紀錄：${buildInteractionSummary()}
+剛發生的事：${contextHint || '日常觀察'}
+上一句想法：「${dogState.lastThought || '無'}」
+請說出跟上一句不一樣的新想法：`;
+
+      let text = '';
+      let lastErr = null;
+      for (let attempt = 0; attempt < 2 && !text; attempt++) {
+        try {
+          const reply = await engine.chat.completions.create({
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: userPrompt }
+            ],
+            temperature: 0.9 + attempt * 0.1,
+            max_tokens: 400
+          });
+          text = cleanLLMText(reply.choices?.[0]?.message?.content);
+          if (text.length < 2) text = '';
+        } catch (err) {
+          lastErr = err;
+          console.error('生成失敗：', err);
+        }
+      }
+
+      if (text) {
+        dogState.lastThought = text;
+        speechText.textContent = text;
+        genSource.textContent = `（${modelLabel}）`;
+      } else {
+        speechText.textContent = lastErr ? `生成失敗：${lastErr.message || lastErr}` : '模型沒有產生內容，請按「重新生成想法」再試一次';
+        genSource.textContent = '';
+      }
+
+      isTalking = false;
+      isGenerating = false;
+    }
+
+    function onDogInteract() {
+      dogState.attention = Math.min(100, dogState.attention + 25);
+      dogState.playfulness = Math.min(100, dogState.playfulness + 12);
+      dogState.energy = Math.min(100, dogState.energy + 4);
+      dogState.sleepiness = Math.max(0, dogState.sleepiness - 5);
+      celebrateTimer = 0.7;
+
+      recordInteraction('pet', '摸摸 / 點擊狗狗');
+      evaluateEmotion('被主人摸摸');
+      if (!isGenerating) generateThought('主人剛剛摸摸並點擊了我');
+    }
+
+    // ========== 啟動 ==========
+    function main() {
+      buildSteps();
+      initThree();
+      animate();
+      evaluateEmotion('系統啟動');
+      runBoot();
+    }
+
+    document.getElementById('retryBtn').addEventListener('click', () => { runBoot(); });
+    document.getElementById('regenBtn').addEventListener('click', () => { if (!isGenerating) generateThought('主人要求重新生成想法'); });
+    document.getElementById('togglePanelBtn').addEventListener('click', () => {
+      document.getElementById('statusPanel').classList.toggle('open');
+      renderStatusPanel();
+    });
+
+    main();
+  </script>
+</body>
+</html>
