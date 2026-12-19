@@ -354,6 +354,13 @@
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
+    // ========== 效能設定 ==========
+    const IS_MOBILE = matchMedia('(pointer: coarse)').matches || /Android|iPhone|iPad/i.test(navigator.userAgent);
+    const FUR_QUALITY = IS_MOBILE ? 0.5 : 0.75;   // 毛髮殼層數量比例（越低越省 GPU 記憶體與填充率）
+    const LLM_CONTEXT = 2048;                      // 縮小 KV cache，省顯存
+    const THINK_TOKEN_BUDGET = 150;                // 思考超過這個 token 數就中斷，避免想太久
+    const RESCUE_WITHOUT_THINK = true;             // 思考超時/失敗時，以快速模式補一句（設 false 則只顯示錯誤）
+
     // ========== 核心狀態 ==========
     let scene, camera, renderer, controls;
     let dogGroup, groundMesh, targetMarker, contactShadow;
@@ -574,12 +581,14 @@
 
       renderer = new THREE.WebGLRenderer({ antialias: true });
       renderer.setSize(window.innerWidth, window.innerHeight);
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, IS_MOBILE ? 1.25 : 1.5));
       renderer.shadowMap.enabled = true;
       renderer.shadowMap.type = THREE.PCFSoftShadowMap;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
       renderer.toneMappingExposure = 1.05;
       container.appendChild(renderer.domElement);
+      renderer.domElement.addEventListener('webglcontextlost', (e) => { e.preventDefault(); console.warn('WebGL context lost'); });
+      renderer.domElement.addEventListener('webglcontextrestored', () => { console.warn('WebGL context restored'); });
 
       // 環境光照（柔和反射，讓眼睛與鼻子有真實高光）
       const pmrem = new THREE.PMREMGenerator(renderer);
@@ -601,7 +610,7 @@
       const dirLight = new THREE.DirectionalLight(0xfff1dc, 2.6);
       dirLight.position.set(4, 8, 5);
       dirLight.castShadow = true;
-      dirLight.shadow.mapSize.set(2048, 2048);
+      dirLight.shadow.mapSize.set(1024, 1024);
       dirLight.shadow.camera.left = -4; dirLight.shadow.camera.right = 4;
       dirLight.shadow.camera.top = 4; dirLight.shadow.camera.bottom = -4;
       dirLight.shadow.camera.near = 1; dirLight.shadow.camera.far = 20;
@@ -722,10 +731,10 @@
       return t;
     })();
 
-    function furMaterial(color, shell, len, rep) {
+    function furMaterial(color, shells, len, rep) {
       const m = new THREE.MeshStandardMaterial({ color, roughness: 0.88, metalness: 0 });
       const U = {
-        uShell: { value: shell },
+        uShells: { value: Math.max(1, shells) },
         uLen: { value: len },
         uRep: { value: new THREE.Vector2(rep[0], rep[1]) },
         uNoise: { value: furNoise }
@@ -733,32 +742,42 @@
       m.onBeforeCompile = (sh) => {
         Object.assign(sh.uniforms, U);
         sh.vertexShader = sh.vertexShader
-          .replace('#include <common>', '#include <common>\nuniform float uShell;\nuniform float uLen;\nvarying vec2 vFurUv;')
-          .replace('#include <begin_vertex>',
-            '#include <begin_vertex>\nvFurUv = uv;\ntransformed += normalize(objectNormal) * uLen * uShell;');
+          .replace('#include <common>', '#include <common>\nuniform float uShells;\nuniform float uLen;\nvarying vec2 vFurUv;\nvarying float vShell;')
+          .replace('#include <begin_vertex>', `#include <begin_vertex>
+            float shellT = 0.0;
+            #ifdef USE_INSTANCING
+              shellT = (float(gl_InstanceID) + 1.0) / uShells;
+            #endif
+            vShell = shellT;
+            vFurUv = uv;
+            transformed += normalize(objectNormal) * uLen * shellT;`);
         sh.fragmentShader = sh.fragmentShader
-          .replace('#include <common>', '#include <common>\nuniform float uShell;\nuniform vec2 uRep;\nuniform sampler2D uNoise;\nvarying vec2 vFurUv;')
+          .replace('#include <common>', '#include <common>\nuniform vec2 uRep;\nuniform sampler2D uNoise;\nvarying vec2 vFurUv;\nvarying float vShell;')
           .replace('#include <color_fragment>', `#include <color_fragment>
             vec4 fn = texture2D(uNoise, vFurUv * uRep);
-            if (uShell > 0.0 && fn.r < uShell * 0.95 + 0.03) discard;
-            diffuseColor.rgb *= mix(0.5, 1.06, uShell) * (0.88 + 0.24 * fn.g);`);
+            if (vShell > 0.0 && fn.r < vShell * 0.95 + 0.03) discard;
+            diffuseColor.rgb *= mix(0.5, 1.06, vShell) * (0.88 + 0.24 * fn.g);`);
       };
-      m.customProgramCacheKey = () => 'shell-fur-v1';
+      m.customProgramCacheKey = () => 'shell-fur-v2';
       return m;
     }
 
     const noRaycast = () => {};
+    const IDENTITY = new THREE.Matrix4();
 
+    // 本體（根部）+ 一個 InstancedMesh 承載所有外層毛髮殼，大幅減少物件與材質數量
     function furPart(geo, color, { shells = 10, len = 0.03, rep = [5, 3], cast = true } = {}) {
       const base = new THREE.Mesh(geo, furMaterial(color, 0, len, rep));
       base.castShadow = cast;
       base.receiveShadow = true;
-      for (let i = 1; i <= shells; i++) {
-        const s = new THREE.Mesh(geo, furMaterial(color, i / shells, len, rep));
-        s.raycast = noRaycast;
-        s.receiveShadow = true;
-        base.add(s);
-      }
+      const n = Math.max(3, Math.round(shells * FUR_QUALITY));
+      const inst = new THREE.InstancedMesh(geo, furMaterial(color, n, len, rep), n);
+      for (let i = 0; i < n; i++) inst.setMatrixAt(i, IDENTITY);
+      inst.instanceMatrix.needsUpdate = true;
+      inst.frustumCulled = false;
+      inst.receiveShadow = true;
+      inst.raycast = noRaycast;
+      base.add(inst);
       return base;
     }
 
@@ -1115,7 +1134,7 @@
           moveTarget = null;
           targetMarker.visible = false;
           celebrateTimer = 1.1;
-          if (!isGenerating && appReady) generateThought('剛跑到指定地板位置');
+          if (!isGenerating && appReady) generateThought('我跑到主人指的地方了');
         }
       } else {
         const k = Math.min(1, dt * 10);
@@ -1322,7 +1341,7 @@
               `載入模型中 ${Math.round((p.progress || 0) * 100)}%（已耗時 ${sec} 秒）`,
               p.text || '');
           }
-        });
+        }, { context_window_size: LLM_CONTEXT });
       } catch (e) {
         setStep(2, 'error');
         engine = null;
@@ -1379,11 +1398,11 @@
       document.getElementById('regenBtn').style.display = 'block';
       document.getElementById('speechBubble').classList.add('show');
 
-      generateThought('剛醒來看到環境');
+      generateThought('我剛醒來，看看四周');
 
       if (!loopsStarted) {
         loopsStarted = true;
-        setInterval(() => { if (appReady && !isGenerating) generateThought('定時觀察環境與心情'); }, 40000);
+        setInterval(() => { if (appReady && !isGenerating) generateThought('安靜待著發呆'); }, 40000);
         setInterval(tickDogState, 15000);
       }
     }
@@ -1411,63 +1430,104 @@
       return text;
     }
 
-    // 狗狗想法：只使用 LLM，沒有預設語料。失敗時如實顯示錯誤，可按「重新生成想法」
+    // ---- 狗狗人設（第一人稱、主人稱呼、few-shot 範例讓小模型穩定入戲） ----
+    const DOG_SYSTEM = `你是一隻黃金獵犬小狗，和你最愛的主人住在一起。你不是助理也不是 AI，你就是這隻狗狗本人。
+規則：
+1. 用「我」說話，稱呼對方「主人」，絕對不要說「用戶」「使用者」。
+2. 說話像小狗：單純、直覺、愛撒嬌，可以用「汪」「嗅嗅」「搖尾巴」等聲音與動作。
+3. 只說當下的感覺（天氣、時間、心情、剛發生的事），不分析、不列點、不解釋。
+4. 只輸出 1~2 句中文，30 字以內。
+5. 思考請極短，一兩句就好，直接想出狗狗會說的話。`;
+
+    const DOG_SHOTS = [
+      ['【感受】天氣：晴朗 26度，白天。心情：開心。剛剛：主人摸了摸我。', '汪汪！主人摸我了～尾巴停不下來啦！'],
+      ['【感受】天氣：下雨 18度，傍晚。心情：有點憂鬱。剛剛：安靜發呆。', '外面嘩啦啦的…主人坐我旁邊好不好？'],
+      ['【感受】天氣：大致晴朗 24度，深夜。心情：想睡覺。剛剛：沒什麼事。', '哈啊～眼皮好重…我先趴一下下喔。']
+    ];
+    const BAD_VOICE = /用戶|使用者|作為|助手|AI|模型|好的[，,]/;
+
+    // 狗狗想法：只使用 LLM，沒有預設語料。串流輸出 + 思考預算，避免卡在思考太久
     async function generateThought(contextHint = '') {
       if (isGenerating || !engine) return;
       isGenerating = true;
-      isTalking = true;
+      isTalking = false;
 
       const speechText = document.getElementById('speechText');
       const genSource = document.getElementById('genSource');
       document.getElementById('speechBubble').classList.add('show');
-      speechText.textContent = '思考中...';
+      speechText.textContent = '💭 思考中…';
       genSource.textContent = '';
 
       const temp = weatherData ? Math.round(weatherData.temperature_2m) : '?';
       const weatherDesc = weatherData ? weatherCodeToText(weatherData.weather_code) : '未知';
       const period = getTimePeriodInfo();
       const emotionText = emotionMap[currentEmotion]?.text || '平常';
+      const body = [];
+      if (dogState.moodNote) body.push(dogState.moodNote);
+      body.push(`精力${Math.round(dogState.energy)}`, `想玩${Math.round(dogState.playfulness)}`, `睏意${Math.round(dogState.sleepiness)}`);
 
-      const stateDesc = [];
-      if (dogState.moodNote) stateDesc.push(dogState.moodNote);
-      stateDesc.push(`精力${Math.round(dogState.energy)}`, `想玩${Math.round(dogState.playfulness)}`,
-        `睏意${Math.round(dogState.sleepiness)}`, `關注度${Math.round(dogState.attention)}`);
+      const total = interactionHistory.petCount + interactionHistory.runCount;
+      const userPrompt = `【感受】天氣：${weatherDesc} ${temp}度，${period.label}。心情：${emotionText}（${currentEmotionReason}）。身體：${body.join('、')}。`
+        + `主人陪我玩了 ${total} 次。剛剛：${contextHint || '安靜待著'}。`
+        + (dogState.lastThought ? `我上一句說：「${dogState.lastThought}」，這次換不一樣的。` : '');
 
-      const systemPrompt = `你是一隻黃金獵犬小狗。用第一人稱、短、自然、可愛的語氣說出當下想法。只輸出 1~2 句中文，不超過 35 字。不要思考過程、不要分析、不要標籤。每次想法要有變化，不要重複上一句。`;
-      const userPrompt = `環境：${placeName || '這裡'}，${period.label}，天氣${weatherDesc}，${temp}度
-目前情緒：${emotionText}（${currentEmotionScore}分，原因：${currentEmotionReason}）
-內在狀態：${stateDesc.join('，')}
-互動紀錄：${buildInteractionSummary()}
-剛發生的事：${contextHint || '日常觀察'}
-上一句想法：「${dogState.lastThought || '無'}」
-請說出跟上一句不一樣的新想法：`;
+      const messages = [{ role: 'system', content: DOG_SYSTEM }];
+      DOG_SHOTS.forEach(([u, a]) => { messages.push({ role: 'user', content: u }, { role: 'assistant', content: a }); });
+      messages.push({ role: 'user', content: userPrompt });
 
-      let text = '';
-      let lastErr = null;
+      // 一次串流生成；回傳 { text, overrun }
+      const runOnce = async (noThink, temperature) => {
+        const stream = await engine.chat.completions.create({
+          messages, temperature, stream: true,
+          max_tokens: noThink ? 70 : 320,
+          ...(noThink ? { extra_body: { enable_thinking: false } } : {})
+        });
+        let raw = '', n = 0, overrun = false;
+        for await (const chunk of stream) {
+          raw += chunk.choices?.[0]?.delta?.content || '';
+          n++;
+          const thinking = raw.includes('<think>') && !raw.includes('</think>');
+          if (thinking) {
+            isTalking = false;
+            speechText.textContent = `💭 思考中…（${n}）`;
+            if (!noThink && n > THINK_TOKEN_BUDGET) { overrun = true; engine.interruptGenerate(); break; }
+          } else {
+            const partial = cleanLLMText(raw);
+            if (partial) { isTalking = true; speechText.textContent = partial; }
+          }
+        }
+        isTalking = false;
+        return { text: overrun ? '' : cleanLLMText(raw), overrun };
+      };
+
+      const t0 = performance.now();
+      let text = '', mode = '', lastErr = null;
+      try { await engine.resetChat(); } catch (e) { /* 忽略 */ }
+
       for (let attempt = 0; attempt < 2 && !text; attempt++) {
         try {
-          const reply = await engine.chat.completions.create({
-            messages: [
-              { role: 'system', content: systemPrompt },
-              { role: 'user', content: userPrompt }
-            ],
-            temperature: 0.9 + attempt * 0.1,
-            max_tokens: 400
-          });
-          text = cleanLLMText(reply.choices?.[0]?.message?.content);
-          if (text.length < 2) text = '';
-        } catch (err) {
-          lastErr = err;
-          console.error('生成失敗：', err);
-        }
+          const r = await runOnce(false, 0.85 + attempt * 0.1);
+          if (r.text.length >= 2 && !BAD_VOICE.test(r.text)) { text = r.text; mode = '思考'; }
+          else if (r.overrun) break;          // 想太久就不再重想，直接補救
+        } catch (err) { lastErr = err; console.error('生成失敗：', err); break; }
       }
 
+      if (!text && RESCUE_WITHOUT_THINK) {
+        try {
+          try { await engine.resetChat(); } catch (e) {}
+          const r = await runOnce(true, 0.9);
+          const fixed = r.text.replace(/用戶|使用者/g, '主人');
+          if (fixed.length >= 2) { text = fixed; mode = '快速補答'; }
+        } catch (err) { lastErr = err; console.error('快速補答失敗：', err); }
+      }
+
+      const sec = ((performance.now() - t0) / 1000).toFixed(1);
       if (text) {
         dogState.lastThought = text;
         speechText.textContent = text;
-        genSource.textContent = `（${modelLabel}）`;
+        genSource.textContent = `（${modelLabel} · ${mode} ${sec}s）`;
       } else {
-        speechText.textContent = lastErr ? `生成失敗：${lastErr.message || lastErr}` : '模型沒有產生內容，請按「重新生成想法」再試一次';
+        speechText.textContent = lastErr ? `生成失敗：${lastErr.message || lastErr}` : '這次沒想出來，請按「重新生成想法」再試一次';
         genSource.textContent = '';
       }
 
@@ -1484,7 +1544,7 @@
 
       recordInteraction('pet', '摸摸 / 點擊狗狗');
       evaluateEmotion('被主人摸摸');
-      if (!isGenerating) generateThought('主人剛剛摸摸並點擊了我');
+      if (!isGenerating) generateThought('主人摸了摸我');
     }
 
     // ========== 啟動 ==========
@@ -1497,7 +1557,7 @@
     }
 
     document.getElementById('retryBtn').addEventListener('click', () => { runBoot(); });
-    document.getElementById('regenBtn').addEventListener('click', () => { if (!isGenerating) generateThought('主人要求重新生成想法'); });
+    document.getElementById('regenBtn').addEventListener('click', () => { if (!isGenerating) generateThought('想換個說法'); });
     document.getElementById('togglePanelBtn').addEventListener('click', () => {
       document.getElementById('statusPanel').classList.toggle('open');
       renderStatusPanel();
