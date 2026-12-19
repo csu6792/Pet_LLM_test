@@ -356,7 +356,7 @@
 
     // ========== 效能設定 ==========
     const IS_MOBILE = matchMedia('(pointer: coarse)').matches || /Android|iPhone|iPad/i.test(navigator.userAgent);
-    const FUR_QUALITY = IS_MOBILE ? 0.5 : 0.75;   // 毛髮殼層數量比例（越低越省 GPU 記憶體與填充率）
+    const FUR_QUALITY = IS_MOBILE ? 0.4 : 0.75;   // 毛髮殼層數量比例（越低越省 GPU 記憶體與填充率）
     const LLM_CONTEXT = 2048;                      // 縮小 KV cache，省顯存
     const USE_THINKING = false;                    // Qwen3.5 預設為非思考模式；改 true 可嘗試讓模型思考（WebLLM 對此無專用開關）
     const THINK_TOKEN_BUDGET = 150;                // 思考超過這個 token 數就中斷，避免想太久
@@ -582,7 +582,7 @@
 
       renderer = new THREE.WebGLRenderer({ antialias: true });
       renderer.setSize(window.innerWidth, window.innerHeight);
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio, IS_MOBILE ? 1.25 : 1.5));
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, IS_MOBILE ? 1.1 : 1.5));
       renderer.shadowMap.enabled = true;
       renderer.shadowMap.type = THREE.PCFSoftShadowMap;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -611,7 +611,7 @@
       const dirLight = new THREE.DirectionalLight(0xfff1dc, 2.6);
       dirLight.position.set(4, 8, 5);
       dirLight.castShadow = true;
-      dirLight.shadow.mapSize.set(1024, 1024);
+      dirLight.shadow.mapSize.set(IS_MOBILE ? 512 : 1024, IS_MOBILE ? 512 : 1024);
       dirLight.shadow.camera.left = -4; dirLight.shadow.camera.right = 4;
       dirLight.shadow.camera.top = 4; dirLight.shadow.camera.bottom = -4;
       dirLight.shadow.camera.near = 1; dirLight.shadow.camera.far = 20;
@@ -694,6 +694,7 @@
     }
 
     function startRunningTo(targetVec) {
+      dogState.lastRunDist = dogGroup.position.distanceTo(targetVec);
       moveTarget = targetVec.clone();
       isRunning = true;
       celebrateTimer = 0;
@@ -1135,7 +1136,7 @@
           moveTarget = null;
           targetMarker.visible = false;
           celebrateTimer = 1.1;
-          if (!isGenerating && appReady) generateThought('我跑到主人指的地方了');
+          if (!isGenerating && appReady && Date.now() - lastThoughtAt > 12000) generateThought('我跑到主人指的地方了');
         }
       } else {
         const k = Math.min(1, dt * 10);
@@ -1157,6 +1158,8 @@
       contactShadow.scale.set(sh, sh, sh);
     }
 
+    let lastThoughtAt = 0;
+    let frameCount = 0;
     let lastFrameTime = performance.now();
     function animate(now = performance.now()) {
       requestAnimationFrame(animate);
@@ -1167,6 +1170,9 @@
       updateMovement(dt);
       animateDog(dt, now / 1000);
       controls.update();
+      // LLM 生成時 GPU 要同時跑模型，每兩幀才繪一次 3D，讓生成更順、畫面不卡死
+      frameCount++;
+      if (isGenerating && (frameCount & 1)) return;
       renderer.render(scene, camera);
     }
 
@@ -1282,12 +1288,14 @@
       setProgress(null, 'LLM 載入失敗，無法進入', '');
     }
 
+    let webllmUrlUsed = '';
+    let llmWorker = null;
     async function importWebLLM() {
       let lastErr = null;
       for (const url of WEBLLM_URLS) {
         try {
           const mod = await import(/* @vite-ignore */ url);
-          if (mod && mod.CreateMLCEngine && mod.prebuiltAppConfig) return mod;
+          if (mod && mod.CreateMLCEngine && mod.prebuiltAppConfig) { webllmUrlUsed = url; return mod; }
           lastErr = new Error('模組內容不完整：' + url);
         } catch (e) {
           lastErr = e;
@@ -1333,20 +1341,43 @@
         cacheBackend: ('caches' in window) ? 'cache' : 'indexeddb'
       };
       if (engine) { try { await engine.unload(); } catch (e) {} engine = null; }
+      if (llmWorker) { llmWorker.terminate(); llmWorker = null; }
+
+      let lastProgressAt = performance.now();
+      const stallTimer = setInterval(() => {
+        const idle = Math.round((performance.now() - lastProgressAt) / 1000);
+        if (idle >= 45) document.getElementById('loadDetail').textContent =
+          `已 ${idle} 秒沒有進度（網路較慢或裝置正在編譯）。已下載的部分會被快取，必要時可重新整理頁面後續載。`;
+      }, 5000);
+      const engCfg = {
+        appConfig,
+        initProgressCallback: (p) => {
+          lastProgressAt = performance.now();
+          const sec = Math.round((performance.now() - t0) / 1000);
+          setProgress(typeof p.progress === 'number' ? 0.05 + p.progress * 0.9 : null,
+            `載入模型中 ${Math.round((p.progress || 0) * 100)}%（已耗時 ${sec} 秒）`,
+            p.text || '');
+        }
+      };
+      const chatOpts = { context_window_size: LLM_CONTEXT };
       try {
-        engine = await webllm.CreateMLCEngine(modelId, {
-          appConfig,
-          initProgressCallback: (p) => {
-            const sec = Math.round((performance.now() - t0) / 1000);
-            setProgress(typeof p.progress === 'number' ? 0.05 + p.progress * 0.9 : null,
-              `載入模型中 ${Math.round((p.progress || 0) * 100)}%（已耗時 ${sec} 秒）`,
-              p.text || '');
-          }
-        }, { context_window_size: LLM_CONTEXT });
+        // 優先在 Web Worker 中執行模型，生成時不會卡住畫面與觸控
+        try {
+          const code = `import { WebWorkerMLCEngineHandler } from "${webllmUrlUsed}";\n`
+            + `const h = new WebWorkerMLCEngineHandler();\nself.onmessage = (m) => h.onmessage(m);`;
+          llmWorker = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })), { type: 'module' });
+          engine = await webllm.CreateWebWorkerMLCEngine(llmWorker, modelId, engCfg, chatOpts);
+        } catch (we) {
+          console.warn('Web Worker 引擎失敗，改用主執行緒執行同一個模型：', we);
+          if (llmWorker) { llmWorker.terminate(); llmWorker = null; }
+          engine = await webllm.CreateMLCEngine(modelId, engCfg, chatOpts);
+        }
       } catch (e) {
         setStep(2, 'error');
         engine = null;
         throw new BootError('模型下載或編譯失敗：' + (e?.message || e));
+      } finally {
+        clearInterval(stallTimer);
       }
       setStep(2, 'done');
 
@@ -1391,7 +1422,16 @@
       enterApp();
     }
 
-    function enterApp() {
+    async function enterApp() {
+      setProgress(1, '建立 3D 場景中...', '');
+      await new Promise(r => setTimeout(r, 60));
+      try {
+        if (!scene) { initThree(); animate(); }
+      } catch (e) {
+        showError(new BootError('3D 場景建立失敗（WebGL 不可用或記憶體不足）：' + (e?.message || e)));
+        return;
+      }
+      evaluateEmotion('進入場景');
       appReady = true;
       setProgress(1, '載入完成！', '');
       const ov = document.getElementById('loading');
@@ -1441,12 +1481,12 @@
 4. 只輸出 1~2 句中文，30 字以內。${USE_THINKING ? '\n5. 思考請極短，一兩句就好，直接想出狗狗會說的話。' : ''}`;
 
     const DOG_SHOTS = [
-      ['【感受】天氣：晴朗 26度，白天。心情：開心。\n【重點】主人摸了摸我', '汪！主人的手好暖，我再蹭一下。'],
+      ['【感受】天氣：晴朗 26度，白天。心情：開心。\n【重點】被摸摸好舒服', '汪！主人的手好暖，我再蹭一下。'],
       ['【感受】天氣：下雨 18度，傍晚。心情：有點憂鬱。\n【重點】天氣', '外面一直滴答滴答…主人陪我待在家好不好？'],
       ['【感受】天氣：大致晴朗 24度，深夜。心情：想睡覺。\n【重點】時間', '好晚了喔，我的眼睛快睜不開了…晚安主人。'],
-      ['【感受】天氣：晴朗 36度，白天。心情：熱到吐舌。\n【重點】天氣', '哈～哈～今天好熱，我想躺在涼涼的地板上。'],
-      ['【感受】天氣：雷雨 22度，傍晚。心情：緊張。\n【重點】天氣', '剛剛轟隆一聲嚇到我了，我要躲在主人腳邊。'],
-      ['【感受】天氣：晴朗 25度，白天。心情：超興奮。\n【重點】我跑到主人指的地方', '我衝過來啦！主人看我跑得快不快？']
+      ['【感受】天氣：晴朗 36度，白天。心情：熱到吐舌。\n【重點】身體的感覺', '好熱喔，我想躺在涼涼的地板上吐舌頭。'],
+      ['【感受】天氣：多雲 23度，白天。心情：平靜。\n【重點】跑完有點喘', '哈哈…跑得好快，我先喘一口氣再說。'],
+      ['【感受】天氣：晴朗 25度，早晨。心情：開心。\n【重點】這裡的味道', '嗅嗅～這邊有青草的味道，好香喔。']
     ];
     const BAD_VOICE = /用戶|使用者|作為|助手|AI|模型|好的[，,]/;
     // 輸出品質檢查：太長、語氣詞堆疊、或和上一句太像都視為失敗
@@ -1483,13 +1523,19 @@
       if (dogState.attention <= 25) body.push('想被摸摸');
 
       // 這次想說的「重點」：有剛發生的事就說那件事，否則輪流挑一個主題
-      let focus;
-      if (/摸/.test(contextHint)) focus = '主人摸了摸我';
-      else if (/跑到/.test(contextHint)) focus = '我跑到主人指的地方';
-      else {
-        const topics = ['天氣', '時間', '心情', '身體的感覺'].filter(t => t !== dogState.lastFocus);
-        focus = topics[Math.floor(Math.random() * topics.length)];
-      }
+      const FOCUS_POOL = {
+        pet: ['被摸摸好舒服', '主人的手好暖', '想要更多摸摸', '主人一直陪著我'],
+        run: ['跑完有點喘', '這裡的味道', '主人剛剛叫我過來', '我想再跑一次', '從這裡看到的風景', '主人在看我嗎'],
+        other: ['天氣', '時間', '心情', '身體的感覺']
+      };
+      let kind = 'other';
+      if (/摸/.test(contextHint)) kind = 'pet';
+      else if (/跑到/.test(contextHint)) kind = 'run';
+      // 互動事件有 35% 機率改聊別的主題，避免一直重複同一件事
+      if (kind !== 'other' && Math.random() < 0.35) kind = 'other';
+      let pool = FOCUS_POOL[kind].filter(t => t !== dogState.lastFocus);
+      let focus = pool[Math.floor(Math.random() * pool.length)];
+      if (kind === 'run' && dogState.lastRunDist > 3.5 && focus === '跑完有點喘') focus = '跑了好遠，好喘';
       dogState.lastFocus = focus;
 
       const userPrompt = `【感受】天氣：${weatherDesc} ${temp}度，${period.label}。心情：${emotionText}。${body.length ? '身體：' + body.join('、') + '。' : ''}\n`
@@ -1567,6 +1613,7 @@
 
       isTalking = false;
       isGenerating = false;
+      lastThoughtAt = Date.now();
     }
 
     function onDogInteract() {
@@ -1584,10 +1631,8 @@
     // ========== 啟動 ==========
     function main() {
       buildSteps();
-      initThree();
-      animate();
       evaluateEmotion('系統啟動');
-      runBoot();
+      runBoot();   // 先載入 LLM；成功後 enterApp() 才建立 3D 場景
     }
 
     document.getElementById('retryBtn').addEventListener('click', () => { runBoot(); });
