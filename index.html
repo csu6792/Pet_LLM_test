@@ -273,7 +273,7 @@
     <ul class="steps" id="stepList"></ul>
     <div class="progress-bar"><div class="fill" id="progressFill"></div></div>
     <div id="loadDetail" style="font-size:12px;opacity:0.65;max-width:340px;min-height:34px">
-      首次載入需下載約 400~500 MB 的模型，之後會從瀏覽器快取讀取，請保持網路連線
+      首次載入需下載數百 MB 的模型，之後會從瀏覽器快取讀取，請保持網路連線
     </div>
     <div class="error-box" id="errorBox" hidden>
       <div id="errorMsg"></div>
@@ -358,6 +358,7 @@
     const IS_MOBILE = matchMedia('(pointer: coarse)').matches || /Android|iPhone|iPad/i.test(navigator.userAgent);
     const FUR_QUALITY = IS_MOBILE ? 0.5 : 0.75;   // 毛髮殼層數量比例（越低越省 GPU 記憶體與填充率）
     const LLM_CONTEXT = 2048;                      // 縮小 KV cache，省顯存
+    const USE_THINKING = false;                    // Qwen3.5 預設為非思考模式；改 true 可嘗試讓模型思考（WebLLM 對此無專用開關）
     const THINK_TOKEN_BUDGET = 150;                // 思考超過這個 token 數就中斷，避免想太久
     const RESCUE_WITHOUT_THINK = true;             // 思考超時/失敗時，以快速模式補一句（設 false 則只顯示錯誤）
 
@@ -1250,8 +1251,8 @@
       `https://esm.sh/@mlc-ai/web-llm@${WEBLLM_VERSION}`
     ];
     // 有 shader-f16 用 q4f16（較小較快），否則用 q4f32
-    const MODEL_F16 = 'Qwen3-0.6B-q4f16_1-MLC';
-    const MODEL_F32 = 'Qwen3-0.6B-q4f32_1-MLC';
+    const MODEL_F16 = 'Qwen3.5-0.8B-q4f16_1-MLC';
+    const MODEL_F32 = 'Qwen3.5-0.8B-q4f32_1-MLC';
 
     const STEPS = ['檢查 WebGPU', '載入 WebLLM 函式庫', '下載並編譯模型', '模型暖機測試', '取得天氣'];
     class BootError extends Error {}
@@ -1355,7 +1356,8 @@
       try {
         const r = await engine.chat.completions.create({
           messages: [{ role: 'user', content: '用一個字回答：汪' }],
-          max_tokens: 16, temperature: 0.3
+          max_tokens: 16, temperature: 0.3,
+          ...(USE_THINKING ? {} : { extra_body: { enable_thinking: false } })
         });
         const out = r.choices?.[0]?.message?.content;
         if (typeof out !== 'string') throw new Error('模型沒有回傳文字');
@@ -1436,8 +1438,7 @@
 1. 用「我」說話，稱呼對方「主人」，絕對不要說「用戶」「使用者」。
 2. 說話像小狗：單純、直覺、愛撒嬌，可以用「汪」「嗅嗅」「搖尾巴」等聲音與動作。
 3. 只說當下的感覺（天氣、時間、心情、剛發生的事），不分析、不列點、不解釋。
-4. 只輸出 1~2 句中文，30 字以內。
-5. 思考請極短，一兩句就好，直接想出狗狗會說的話。`;
+4. 只輸出 1~2 句中文，30 字以內。${USE_THINKING ? '\n5. 思考請極短，一兩句就好，直接想出狗狗會說的話。' : ''}`;
 
     const DOG_SHOTS = [
       ['【感受】天氣：晴朗 26度，白天。心情：開心。\n【重點】主人摸了摸我', '汪！主人的手好暖，我再蹭一下。'],
@@ -1503,7 +1504,8 @@
       const runOnce = async (noThink, temperature) => {
         const stream = await engine.chat.completions.create({
           messages, temperature, top_p: noThink ? 0.8 : 0.95, stream: true,
-          max_tokens: noThink ? 70 : 320,
+          max_tokens: noThink ? 80 : 320,
+          ...(noThink ? { presence_penalty: 0.5 } : {}),
           ...(noThink ? { extra_body: { enable_thinking: false } } : {})
         });
         let raw = '', n = 0, overrun = false;
@@ -1534,8 +1536,8 @@
 
       for (let attempt = 0; attempt < 2 && !text; attempt++) {
         try {
-          const r = await runOnce(false, 0.6 + attempt * 0.1);
-          if (isGoodThought(r.text)) { text = r.text; mode = '思考'; }
+          const r = await runOnce(!USE_THINKING, USE_THINKING ? 0.6 + attempt * 0.1 : 0.7 + attempt * 0.1);
+          if (isGoodThought(r.text)) { text = r.text; mode = USE_THINKING ? '思考' : '生成'; }
           else if (r.overrun) break;          // 想太久就不再重想，直接補救
         } catch (err) {
           lastErr = err; console.error('生成失敗：', err);
@@ -1544,7 +1546,7 @@
         }
       }
 
-      if (!text && RESCUE_WITHOUT_THINK) {
+      if (!text && USE_THINKING && RESCUE_WITHOUT_THINK) {
         try {
           try { await engine.resetChat(); } catch (e) {}
           const r = await runOnce(true, 0.7);
