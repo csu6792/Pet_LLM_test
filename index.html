@@ -1508,19 +1508,23 @@
         });
         let raw = '', n = 0, overrun = false;
         for await (const chunk of stream) {
+          // 已中斷：不要 break，必須把串流讀到自然結束，等 WebLLM 內部收尾完才能 resetChat，
+          // 否則會出現 "The current Object has already been disposed"
+          if (overrun) continue;
           raw += chunk.choices?.[0]?.delta?.content || '';
           n++;
           const thinking = raw.includes('<think>') && !raw.includes('</think>');
           if (thinking) {
             isTalking = false;
             speechText.textContent = `💭 思考中…（${n}）`;
-            if (!noThink && n > THINK_TOKEN_BUDGET) { overrun = true; engine.interruptGenerate(); break; }
+            if (!noThink && n > THINK_TOKEN_BUDGET) { overrun = true; engine.interruptGenerate(); }
           } else {
             const partial = cleanLLMText(raw);
             if (partial) { isTalking = true; speechText.textContent = partial; }
           }
         }
         isTalking = false;
+        await new Promise(r => setTimeout(r, 50));   // 讓引擎完成收尾
         return { text: overrun ? '' : cleanLLMText(raw), overrun };
       };
 
@@ -1533,7 +1537,11 @@
           const r = await runOnce(false, 0.6 + attempt * 0.1);
           if (isGoodThought(r.text)) { text = r.text; mode = '思考'; }
           else if (r.overrun) break;          // 想太久就不再重想，直接補救
-        } catch (err) { lastErr = err; console.error('生成失敗：', err); break; }
+        } catch (err) {
+          lastErr = err; console.error('生成失敗：', err);
+          await new Promise(r => setTimeout(r, 200));
+          try { await engine.resetChat(); } catch (e) {}
+        }
       }
 
       if (!text && RESCUE_WITHOUT_THINK) {
