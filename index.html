@@ -341,25 +341,6 @@
     ];
 
     function buildMessages(view, fast) {
-      if (fast) {
-        // 快速模式：prefill 是主要耗時，所以提示詞與狀態都砍到最少（格式交給 JSON Schema 約束，不放範例）
-        const { fish_pos, food_pos, last_state, urgent, ...v } = view;
-        const sysFast = [
-          "Fish brain. Output JSON {state,zone,speed}.",
-          "state: CRUISE SEEK_FOOD HIDE REST CURIOUS",
-          "zone: LEFT RIGHT TOP BOTTOM CENTER NEAR_FOOD HIDE_CORNER AWAY_FROM_TAP",
-          "speed: SLOW NORMAL FAST BURST",
-          "Rules (first match):",
-          "1 fear scared/terrified -> HIDE, FAST or BURST, zone AWAY_FROM_TAP if recent_events has tap else HIDE_CORNER",
-          "2 water_temp warm/too_hot/too_cold or light very_dark -> REST, BOTTOM, SLOW",
-          "3 hunger hungry/starving and pellets_count>0 -> SEEK_FOOD, NEAR_FOOD, FAST. If hunger full/not_hungry never SEEK_FOOD",
-          "4 else CRUISE or CURIOUS, zone different from last_zone"
-        ].join("\n");
-        return [
-          { role: "system", content: sysFast },
-          { role: "user", content: JSON.stringify(v) }
-        ];
-      }
       const m = (x) => (fast ? "" : ` + ${x}`);
       const sys = [
         `You are the brain of a small pet fish (greedy, timid, curious). Output exactly one JSON object and nothing else. Fields: ${fast ? "state, zone, speed" : "state, mood, zone, speed, bubble, hold_sec"}.`,
