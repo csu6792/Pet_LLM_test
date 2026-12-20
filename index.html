@@ -4,230 +4,155 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AI 小魚缸原型 — WebLLM + LFM2.5-1.2B JSON 決策</title>
-  <script src="https://cdn.tailwindcss.com"></script>
   <style>
-    /* 自訂字體與捲軸微調，確保在 Canvas 與面板之間有俐落的深色視覺層次 */
+    :root {
+      --bg: #070d16;
+      --panel: #0e1826;
+      --border: #22354d;
+      --text: #e6eef8;
+      --muted: #8ea3bd;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; }
     body {
-      font-family: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+      display: grid;
+      grid-template-columns: minmax(320px, 1.35fr) minmax(300px, 1fr);
+      gap: 16px;
+      padding: 16px;
+      min-height: 100vh;
     }
-    pre::-webkit-scrollbar {
-      width: 6px;
-      height: 6px;
+    @media (max-width: 900px) {
+      body { grid-template-columns: 1fr; }
     }
-    pre::-webkit-scrollbar-thumb {
-      background: rgba(56, 189, 248, 0.25);
-      border-radius: 9999px;
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
     }
+    canvas {
+      width: 100%;
+      height: auto;
+      aspect-ratio: 16 / 10;
+      background: #03070d;
+      border-radius: 8px;
+      border: 1px solid #18273a;
+      display: block;
+    }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .control {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      flex: 1 1 140px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    input[type="text"], input[type="range"], select {
+      width: 100%;
+      background: #070d16;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 12px;
+    }
+    button {
+      background: #13283f;
+      color: var(--text);
+      border: 1px solid #2b4c70;
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button.primary { background: #0284c7; border-color: #38bdf8; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    pre {
+      margin: 0;
+      background: #050910;
+      border: 1px solid #18273a;
+      border-radius: 8px;
+      padding: 10px;
+      font-size: 12px;
+      line-height: 1.45;
+      overflow: auto;
+      max-height: 240px;
+      color: #a5f3fc;
+    }
+    .status { font-size: 12px; color: var(--muted); }
   </style>
 </head>
-<body class="min-h-screen bg-[#070d16] text-[#e6eef8] antialiased">
-  <div class="mx-auto max-w-7xl p-4 sm:p-6">
-    <!-- 頂部標題列 -->
-    <header class="mb-5 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
-      <div>
-        <div class="inline-flex items-center gap-2 rounded-full border border-sky-400/25 bg-sky-500/10 px-3 py-1 text-xs font-medium text-sky-300">
-          <span class="h-2 w-2 rounded-full bg-sky-400"></span>
-          45° 分光稜鏡預覽 + JSON 行為決策
-        </div>
-        <h1 class="mt-2 text-xl font-semibold tracking-tight text-slate-100 sm:text-2xl">
-          AI 小魚缸原型（WebLLM + LFM2.5-1.2B）
-        </h1>
+<body>
+  <section class="card">
+    <div class="row" style="justify-content: space-between;">
+      <strong>Canvas 魚缸模擬（含 45° 稜鏡鏡像預覽）</strong>
+      <span class="status" id="engineStatus">尚未載入模型（使用本地保底決策）</span>
+    </div>
+    <canvas id="tankCanvas" width="800" height="500"></canvas>
+    <div class="row">
+      <button class="primary" id="feedBtn">丟飼料 (Feed)</button>
+      <button id="tapBtn">敲缸壁 (Tap)</button>
+      <button id="decideBtn">立即請求 LLM JSON</button>
+      <label class="status"><input type="checkbox" id="mirrorToggle" checked /> 45° 稜鏡水平鏡像</label>
+      <label class="status"><input type="checkbox" id="autoToggle" checked /> 自動每 6 秒決策</label>
+      <label class="status"><input type="checkbox" id="schemaToggle" checked /> 嘗試 JSON Schema</label>
+    </div>
+    <div class="row">
+      <div class="control">
+        <span>水溫 (°C): <strong id="tempVal">26</strong></span>
+        <input id="tempSlider" type="range" min="18" max="34" value="26" />
       </div>
-      <p class="text-xs text-slate-400">
-        未載入模型或離線時自動啟用本地 Utility 保底決策，可直接互動預覽。
-      </p>
-    </header>
+      <div class="control">
+        <span>光線 (%): <strong id="lightVal">45</strong></span>
+        <input id="lightSlider" type="range" min="0" max="100" value="45" />
+      </div>
+      <div class="control">
+        <span>飢餓度 (%): <strong id="hungerVal">60</strong></span>
+        <input id="hungerSlider" type="range" min="0" max="100" value="60" />
+      </div>
+    </div>
+  </section>
 
-    <!-- 主雙欄版面 -->
-    <main class="grid grid-cols-1 gap-4 lg:grid-cols-12">
-      <!-- 左側：Canvas 魚缸模擬與環境控制 -->
-      <section class="flex flex-col gap-4 rounded-2xl border border-[#22354d] bg-[#0e1826] p-4 shadow-xl lg:col-span-7">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2">
-            <h2 class="text-sm font-semibold text-slate-100">Canvas 魚缸模擬</h2>
-            <span id="fpsBadge" class="rounded-md bg-slate-900/90 px-2 py-0.5 text-[11px] text-sky-300 border border-slate-700/70">
-              60 FPS
-            </span>
-          </div>
-          <span id="engineStatus" class="text-xs text-slate-400">
-            尚未載入模型（使用本地保底決策）
-          </span>
-        </div>
+  <section class="card">
+    <strong>WebLLM / MLC 設定（LFM2.5-1.2B-Instruct）</strong>
+    <div class="control">
+      <span>Model ID（自訂 MLC 條目或 WebLLM 內建 ID）</span>
+      <input id="modelIdInput" type="text" value="LFM2.5-1.2B-Instruct-q4f16_1-MLC" />
+    </div>
+    <div class="control">
+      <span>自訂模型權重 URL（Hugging Face MLC 目錄，留空則只用內建清單）</span>
+      <input id="modelUrlInput" type="text" placeholder="https://huggingface.co/<user>/LFM2.5-1.2B-Instruct-q4f16_1-MLC/resolve/main/" />
+    </div>
+    <div class="control">
+      <span>model_lib WASM URL（需與 MLC 編譯版本匹配）</span>
+      <input id="modelLibInput" type="text" placeholder="https://.../lfm2_5-1_2b-q4f16_1-webgpu.wasm" />
+    </div>
+    <div class="row">
+      <button class="primary" id="loadBtn">載入 WebLLM</button>
+      <span class="status" id="progressText"></span>
+    </div>
 
-        <!-- 響應式 Canvas -->
-        <div class="relative overflow-hidden rounded-xl border border-[#18273a] bg-[#03070d]">
-          <canvas id="tankCanvas" class="block h-auto w-full aspect-[16/10]"></canvas>
-          <!-- 45° 對角分光參考線提示（僅視覺輔助，不影響鏡像渲染） -->
-          <div class="pointer-events-none absolute bottom-2.5 left-3 rounded-md bg-slate-950/75 px-2.5 py-1 text-[11px] text-slate-300 backdrop-blur-sm border border-slate-800">
-            狀態：<strong id="hudState" class="text-sky-300">CRUISE</strong> · 心情：<strong id="hudMood" class="text-emerald-300">calm</strong> · 飼料：<strong id="hudPellets" class="text-amber-300">0</strong>
-          </div>
-        </div>
+    <strong>最新輸出 JSON（已 Schema 驗證＋容錯清洗）</strong>
+    <pre id="jsonOut">{}</pre>
 
-        <!-- 互動按鈕與開關 -->
-        <div class="flex flex-wrap items-center gap-2">
-          <button
-            id="feedBtn"
-            type="button"
-            class="rounded-lg border border-sky-400/60 bg-sky-600 px-3.5 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-sky-500 active:scale-[0.99]"
-          >
-            丟飼料 (Feed)
-          </button>
-          <button
-            id="tapBtn"
-            type="button"
-            class="rounded-lg border border-[#2b4c70] bg-[#13283f] px-3.5 py-2 text-sm font-medium text-slate-100 transition hover:bg-[#1a3654] active:scale-[0.99]"
-          >
-            敲缸壁 (Tap)
-          </button>
-          <button
-            id="decideBtn"
-            type="button"
-            class="rounded-lg border border-[#2b4c70] bg-[#13283f] px-3.5 py-2 text-sm font-medium text-slate-100 transition hover:bg-[#1a3654] active:scale-[0.99]"
-          >
-            立即請求 LLM JSON
-          </button>
-          <button
-            id="clearLogBtn"
-            type="button"
-            class="ml-auto rounded-lg border border-slate-700 bg-slate-900/70 px-3 py-2 text-xs text-slate-300 transition hover:bg-slate-800"
-          >
-            清除日誌
-          </button>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-x-5 gap-y-2 rounded-xl border border-[#18273a] bg-[#08101b] px-3.5 py-2.5 text-xs text-slate-300">
-          <label class="inline-flex cursor-pointer items-center gap-2 select-none">
-            <input id="mirrorToggle" type="checkbox" checked class="h-4 w-4 rounded accent-sky-500" />
-            <span>45° 稜鏡水平鏡像（氣泡字反向修正）</span>
-          </label>
-          <label class="inline-flex cursor-pointer items-center gap-2 select-none">
-            <input id="autoToggle" type="checkbox" checked class="h-4 w-4 rounded accent-sky-500" />
-            <span>自動每 6 秒決策</span>
-          </label>
-        </div>
-
-        <!-- 環境參數滑桿 -->
-        <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <label class="flex flex-col gap-1.5 rounded-xl border border-[#18273a] bg-[#08101b] p-3 text-xs text-slate-300">
-            <div class="flex items-center justify-between">
-              <span class="text-slate-400">水溫 (°C)</span>
-              <strong id="tempVal" class="font-mono text-sky-300">26</strong>
-            </div>
-            <input id="tempSlider" type="range" min="18" max="34" value="26" class="accent-sky-400 cursor-pointer" />
-          </label>
-
-          <label class="flex flex-col gap-1.5 rounded-xl border border-[#18273a] bg-[#08101b] p-3 text-xs text-slate-300">
-            <div class="flex items-center justify-between">
-              <span class="text-slate-400">光線 (%)</span>
-              <strong id="lightVal" class="font-mono text-sky-300">45</strong>
-            </div>
-            <input id="lightSlider" type="range" min="0" max="100" value="45" class="accent-sky-400 cursor-pointer" />
-          </label>
-
-          <label class="flex flex-col gap-1.5 rounded-xl border border-[#18273a] bg-[#08101b] p-3 text-xs text-slate-300">
-            <div class="flex items-center justify-between">
-              <span class="text-slate-400">飢餓度 (%)</span>
-              <strong id="hungerVal" class="font-mono text-amber-300">60</strong>
-            </div>
-            <input id="hungerSlider" type="range" min="0" max="100" value="60" class="accent-sky-400 cursor-pointer" />
-          </label>
-        </div>
-      </section>
-
-      <!-- 右側：WebLLM / MLC 設定、Schema 驗證 JSON、除錯日誌 -->
-      <section class="flex flex-col gap-4 rounded-2xl border border-[#22354d] bg-[#0e1826] p-4 shadow-xl lg:col-span-5">
-        <div class="flex items-center justify-between">
-          <h2 class="text-sm font-semibold text-slate-100">WebLLM / MLC 設定</h2>
-          <span class="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">LFM2.5-1.2B</span>
-        </div>
-
-        <div class="flex flex-col gap-3">
-          <label class="flex flex-col gap-1 text-xs text-slate-300">
-            <span class="text-slate-400">Model ID（自訂 MLC 條目或 WebLLM 內建 ID）</span>
-            <input
-              id="modelIdInput"
-              type="text"
-              value="LFM2.5-1.2B-Instruct-q4f16_1-MLC"
-              class="rounded-lg border border-[#22354d] bg-[#070d16] px-3 py-2 font-mono text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
-            />
-          </label>
-
-          <label class="flex flex-col gap-1 text-xs text-slate-300">
-            <span class="text-slate-400">自訂模型權重 URL（Hugging Face MLC 目錄，選填）</span>
-            <input
-              id="modelUrlInput"
-              type="text"
-              placeholder="https://huggingface.co/<user>/LFM2.5-1.2B-Instruct-q4f16_1-MLC/resolve/main/"
-              class="rounded-lg border border-[#22354d] bg-[#070d16] px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-sky-400 focus:outline-none"
-            />
-          </label>
-
-          <label class="flex flex-col gap-1 text-xs text-slate-300">
-            <span class="text-slate-400">model_lib WASM URL（需與 MLC 編譯版本匹配）</span>
-            <input
-              id="modelLibInput"
-              type="text"
-              placeholder="https://.../lfm2_5-1_2b-q4f16_1-webgpu.wasm"
-              class="rounded-lg border border-[#22354d] bg-[#070d16] px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-sky-400 focus:outline-none"
-            />
-          </label>
-
-          <div class="flex flex-wrap items-center gap-2.5 pt-1">
-            <button
-              id="loadBtn"
-              type="button"
-              class="rounded-lg border border-sky-400/60 bg-sky-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              載入 WebLLM
-            </button>
-            <span id="progressText" class="text-xs text-slate-400">待命</span>
-          </div>
-        </div>
-
-        <div class="flex flex-col gap-1.5">
-          <div class="flex items-center justify-between">
-            <h3 class="text-xs font-semibold text-slate-200">最新輸出 JSON（已 Schema 驗證）</h3>
-            <span id="sourceBadge" class="rounded bg-amber-500/15 px-2 py-0.5 font-mono text-[11px] text-amber-300 border border-amber-400/30">
-              init_fallback
-            </span>
-          </div>
-          <pre id="jsonOut" class="max-h-56 overflow-auto rounded-xl border border-[#18273a] bg-[#050910] p-3 font-mono text-xs leading-relaxed text-cyan-200">{}</pre>
-        </div>
-
-        <div class="flex flex-col gap-1.5">
-          <h3 class="text-xs font-semibold text-slate-200">原始模型回覆 / 除錯日誌</h3>
-          <pre id="logOut" class="max-h-48 overflow-auto rounded-xl border border-[#18273a] bg-[#050910] p-3 font-mono text-[11px] leading-relaxed text-slate-300"></pre>
-        </div>
-      </section>
-    </main>
-  </div>
+    <strong>原始模型回覆 / 除錯日誌</strong>
+    <pre id="logOut"></pre>
+  </section>
 
   <script type="module">
-    /**
-     * AI 小魚缸原型主程式
-     * 架構：
-     * 1. 60 FPS Canvas 渲染與物理（飼料下落、吃食、驚嚇衰減、45° 稜鏡鏡像、氣泡文字反向修正）
-     * 2. 決策層：優先使用 WebLLM（LFM2.5-1.2B-Instruct），若未載入或發生錯誤則自動退回 Utility 評分
-     * 3. 嚴格 Schema 驗證與數值裁切，確保輸出不會破壞魚缸狀態機
-     */
+    import { CreateMLCEngine, prebuiltAppConfig } from "https://esm.run/@mlc-ai/web-llm";
 
     const canvas = document.getElementById("tankCanvas");
     const ctx = canvas.getContext("2d");
 
-    // 內部邏輯座標系（維持 16:10 比例，搭配 DPR 縮放避免模糊）
-    const LOGICAL_W = 800;
-    const LOGICAL_H = 500;
-
-    function resizeCanvasForDpr() {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      canvas.width = Math.round(LOGICAL_W * dpr);
-      canvas.height = Math.round(LOGICAL_H * dpr);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    }
-    resizeCanvasForDpr();
-    window.addEventListener("resize", resizeCanvasForDpr);
-
-    // 環境狀態
     const env = {
       temp_c: 26,
       light_pct: 45,
@@ -237,14 +162,9 @@
       time_sec: 0
     };
 
-    // 魚的狀態與運動向量
     const fish = {
-      x: 400,
-      y: 250,
-      vx: 1.2,
-      vy: 0,
-      target_x: 520,
-      target_y: 230,
+      x: 400, y: 250, vx: 1.2, vy: 0,
+      target_x: 520, target_y: 230,
       state: "CRUISE",
       mood: "calm",
       tail_speed: 1.0,
@@ -253,123 +173,154 @@
     };
 
     const pellets = [];
-    const bubbles = Array.from({ length: 14 }, () => ({
-      x: Math.random() * LOGICAL_W,
-      y: Math.random() * LOGICAL_H,
-      r: 1.5 + Math.random() * 3,
-      speed: 0.35 + Math.random() * 0.75
-    }));
-
     let engine = null;
-    let webllmModule = null;
     let isDeciding = false;
     let lastAutoAt = 0;
-    let lastFpsTick = performance.now();
-    let frameCount = 0;
+    let schemaSupported = true;
 
     const ALLOWED_STATES = new Set(["CRUISE", "SEEK_FOOD", "HIDE", "REST", "CURIOUS"]);
     const ALLOWED_MOODS = new Set(["calm", "hungry", "scared", "excited", "sleepy"]);
+
+    const DECISION_SCHEMA = {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        state: { type: "string", enum: ["CRUISE", "SEEK_FOOD", "HIDE", "REST", "CURIOUS"] },
+        mood: { type: "string", enum: ["calm", "hungry", "scared", "excited", "sleepy"] },
+        target_norm: {
+          type: "array",
+          items: { type: "number", minimum: 0.1, maximum: 0.9 },
+          minItems: 2,
+          maxItems: 2
+        },
+        tail_speed: { type: "number", minimum: 0.2, maximum: 3.0 },
+        bubble: { type: "string", maxLength: 10 },
+        hold_sec: { type: "number", minimum: 2, maximum: 12 }
+      },
+      required: ["state", "mood", "target_norm", "tail_speed", "bubble", "hold_sec"]
+    };
 
     const logEl = document.getElementById("logOut");
     const jsonEl = document.getElementById("jsonOut");
     const statusEl = document.getElementById("engineStatus");
     const progressEl = document.getElementById("progressText");
-    const sourceBadgeEl = document.getElementById("sourceBadge");
-    const fpsBadgeEl = document.getElementById("fpsBadge");
-    const hudStateEl = document.getElementById("hudState");
-    const hudMoodEl = document.getElementById("hudMood");
-    const hudPelletsEl = document.getElementById("hudPellets");
 
     function log(msg) {
       const ts = new Date().toLocaleTimeString();
-      const current = logEl.textContent || "";
-      logEl.textContent = `[${ts}] ${msg}\n` + current.slice(0, 3200);
+      logEl.textContent = `[${ts}] ${msg}\n` + logEl.textContent.slice(0, 3000);
     }
 
-    /**
-     * 本地 Utility 評分保底決策：
-     * 在尚未載入 WebLLM、WebGPU 不可用或模型輸出異常時提供穩定行為。
-     */
+    function toNum(val, fallback, min, max) {
+      if (typeof val === "number" && Number.isFinite(val)) {
+        return Math.min(max, Math.max(min, val));
+      }
+      if (typeof val === "string") {
+        // 處理模型偶爾吐出 "0.2-3.0" 或 "2-12" 這類區間字串
+        const m = val.match(/-?\d+(?:\.\d+)?/);
+        if (m) {
+          const n = Number(m[0]);
+          if (Number.isFinite(n)) return Math.min(max, Math.max(min, n));
+        }
+      }
+      return fallback;
+    }
+
+    function sanitizeRangeExpressions(jsonLikeText) {
+      // 把 JSON 陣列或數值欄位裡的 `0.1-0.9`、`2-12` 轉成第一個數值，避免 JSON.parse 直接炸掉
+      let out = jsonLikeText
+        .replace(/```(?:json)?/gi, "")
+        .replace(/```/g, "")
+        .trim();
+
+      const match = out.match(/\{[\s\S]*\}/);
+      if (!match) throw new Error("No JSON object found");
+      out = match[0];
+
+      // 修正數值欄位或陣列中未加引號的範圍表示法（如 0.1-0.9 -> 0.1, 2-12 -> 2）
+      out = out.replace(
+        /(:\s*|,\s*\[?\s*)(-?\d+(?:\.\d+)?)\s*-\s*-?\d+(?:\.\d+)?(?=\s*(?:,|\]|\}))/g,
+        "$1$2"
+      );
+      // 去掉尾隨逗號
+      out = out.replace(/,\s*([}\]])/g, "$1");
+      return out;
+    }
+
     function fallbackUtilityDecision(stateEnv) {
       const scores = {
-        SEEK_FOOD: (stateEnv.hunger_pct / 100) * 1.4 + (pellets.length > 0 ? 0.85 : 0),
-        HIDE: (stateEnv.fear_pct / 100) * 1.85,
+        SEEK_FOOD: (stateEnv.hunger_pct / 100) * 1.4 + (pellets.length > 0 ? 0.8 : 0),
+        HIDE: (stateEnv.fear_pct / 100) * 1.8,
         REST: (stateEnv.light_pct < 20 ? 0.9 : 0.1) + (stateEnv.temp_c > 31 ? 0.5 : 0),
-        CURIOUS: stateEnv.last_event === "tap" ? 0.35 : 0.55,
-        CRUISE: 0.72
+        CURIOUS: stateEnv.last_event === "tap" ? 0.4 : 0.55,
+        CRUISE: 0.7
       };
       const bestState = Object.entries(scores).sort((a, b) => b[1] - a[1])[0][0];
-      const moodMap = {
-        HIDE: "scared",
-        SEEK_FOOD: "hungry",
-        REST: "sleepy",
-        CURIOUS: "excited",
-        CRUISE: "calm"
-      };
-      const bubbleMap = {
-        SEEK_FOOD: "有飼料！",
-        HIDE: "先躲一下",
-        REST: "想睡了…",
-        CURIOUS: "那是什麼？",
-        CRUISE: "咕嚕"
-      };
-
       return {
         state: bestState,
-        mood: moodMap[bestState] || "calm",
+        mood: bestState === "HIDE" ? "scared" : bestState === "SEEK_FOOD" ? "hungry" : bestState === "REST" ? "sleepy" : "calm",
         target_norm: [
-          bestState === "HIDE" ? 0.16 : bestState === "SEEK_FOOD" ? 0.65 : 0.5,
+          bestState === "HIDE" ? 0.15 : bestState === "SEEK_FOOD" ? 0.65 : 0.5,
           bestState === "REST" ? 0.8 : 0.45
         ],
         tail_speed: bestState === "HIDE" ? 2.4 : bestState === "REST" ? 0.4 : 1.1,
-        bubble: bubbleMap[bestState] || "咕嚕",
+        bubble: bestState === "SEEK_FOOD" ? "有飼料！" : bestState === "HIDE" ? "先躲一下" : "咕嚕",
         hold_sec: 4
       };
     }
 
-    /**
-     * 抽取並驗證模型輸出的 JSON 結構
-     */
-    function extractAndValidateJson(rawText) {
-      const match = String(rawText).match(/\{[\s\S]*\}/);
-      if (!match) throw new Error("No JSON object found in LLM output");
-      const parsed = JSON.parse(match[0]);
+    function extractAndValidateJson(rawText, fallbackState) {
+      const cleaned = sanitizeRangeExpressions(rawText);
+      const parsed = JSON.parse(cleaned);
 
-      const state = ALLOWED_STATES.has(parsed.state) ? parsed.state : "CRUISE";
-      const mood = ALLOWED_MOODS.has(parsed.mood) ? parsed.mood : "calm";
-      const tx = Array.isArray(parsed.target_norm) ? Number(parsed.target_norm[0]) : 0.5;
-      const ty = Array.isArray(parsed.target_norm) ? Number(parsed.target_norm[1]) : 0.5;
+      const rawState = String(parsed.state ?? "").toUpperCase();
+      const rawMood = String(parsed.mood ?? "").toLowerCase();
+      const state = ALLOWED_STATES.has(rawState) ? rawState : fallbackState.state;
+      const mood = ALLOWED_MOODS.has(rawMood) ? rawMood : fallbackState.mood;
+
+      const arr = Array.isArray(parsed.target_norm) ? parsed.target_norm : [];
+      const tx = toNum(arr[0], fallbackState.target_norm[0], 0.1, 0.9);
+      const ty = toNum(arr[1], fallbackState.target_norm[1], 0.15, 0.85);
+
+      let bubble = String(parsed.bubble ?? "").trim();
+      if (!bubble || bubble.includes("<=") || bubble.includes("字")) {
+        bubble = fallbackState.bubble;
+      }
+      bubble = bubble.slice(0, 8);
 
       return {
         state,
         mood,
-        target_norm: [
-          Number.isFinite(tx) ? Math.min(0.9, Math.max(0.1, tx)) : 0.5,
-          Number.isFinite(ty) ? Math.min(0.85, Math.max(0.15, ty)) : 0.5
-        ],
-        tail_speed: Number.isFinite(Number(parsed.tail_speed))
-          ? Math.min(3, Math.max(0.2, Number(parsed.tail_speed)))
-          : 1.0,
-        bubble: String(parsed.bubble ?? "").trim().slice(0, 10) || "...",
-        hold_sec: Number.isFinite(Number(parsed.hold_sec))
-          ? Math.min(12, Math.max(2, Number(parsed.hold_sec)))
-          : 5
+        target_norm: [Number(tx.toFixed(2)), Number(ty.toFixed(2))],
+        tail_speed: Number(toNum(parsed.tail_speed, fallbackState.tail_speed, 0.2, 3.0).toFixed(1)),
+        bubble,
+        hold_sec: Math.round(toNum(parsed.hold_sec, fallbackState.hold_sec, 2, 12))
       };
     }
 
     function applyDecision(decision, source) {
       fish.state = decision.state;
       fish.mood = decision.mood;
-      fish.target_x = decision.target_norm[0] * LOGICAL_W;
-      fish.target_y = decision.target_norm[1] * LOGICAL_H;
+      fish.target_x = decision.target_norm[0] * canvas.width;
+      fish.target_y = decision.target_norm[1] * canvas.height;
       fish.tail_speed = decision.tail_speed;
       fish.bubble = decision.bubble;
       fish.hold_until = performance.now() + decision.hold_sec * 1000;
-
       jsonEl.textContent = JSON.stringify({ source, ...decision }, null, 2);
-      sourceBadgeEl.textContent = source;
-      hudStateEl.textContent = fish.state;
-      hudMoodEl.textContent = fish.mood;
+    }
+
+    async function callChatCompletion(messages, useSchema) {
+      const body = {
+        temperature: 0.1,
+        max_tokens: 140,
+        messages
+      };
+      if (useSchema) {
+        body.response_format = {
+          type: "json_object",
+          schema: DECISION_SCHEMA
+        };
+      }
+      return engine.chat.completions.create(body);
     }
 
     async function runDecision() {
@@ -381,105 +332,92 @@
         pellets_count: pellets.length,
         current_fish_state: fish.state
       };
+      const fallback = fallbackUtilityDecision(payload);
 
       if (!engine) {
-        applyDecision(fallbackUtilityDecision(payload), "fallback_utility");
-        env.last_event = "idle";
+        applyDecision(fallback, "fallback_utility");
         isDeciding = false;
         return;
       }
 
+      const messages = [
+        {
+          role: "system",
+          content:
+            "你是桌面 AI 魚缸的行為決策器。只輸出單一合法 JSON 物件，嚴禁輸出範圍寫法（如 0.1-0.9 或 2-12）或說明文字。" +
+            '範例：{"state":"SEEK_FOOD","mood":"hungry","target_norm":[0.65,0.45],"tail_speed":1.6,"bubble":"開飯啦","hold_sec":5}'
+        },
+        {
+          role: "user",
+          content:
+            `請依環境填入具體數值（state 限 CRUISE/SEEK_FOOD/HIDE/REST/CURIOUS，mood 限 calm/hungry/scared/excited/sleepy，bubble 限 1~8 字）：` +
+            JSON.stringify(payload)
+        }
+      ];
+
       try {
-        const res = await engine.chat.completions.create({
-          temperature: 0.1,
-          max_tokens: 140,
-          messages: [
-            {
-              role: "system",
-              content:
-                "你是桌面 AI 魚缸的行為決策器。只能輸出單一 JSON 物件，不要 markdown 或解釋。" +
-                '格式：{"state":"CRUISE|SEEK_FOOD|HIDE|REST|CURIOUS","mood":"calm|hungry|scared|excited|sleepy","target_norm":[0.1-0.9,0.15-0.85],"tail_speed":0.2-3.0,"bubble":"<=8字","hold_sec":2-12}'
-            },
-            { role: "user", content: JSON.stringify(payload) }
-          ]
-        });
+        const wantSchema = document.getElementById("schemaToggle").checked && schemaSupported;
+        let res;
+        try {
+          res = await callChatCompletion(messages, wantSchema);
+        } catch (schemaErr) {
+          if (!wantSchema) throw schemaErr;
+          schemaSupported = false;
+          log(`Schema 不支援，降級一般呼叫 (${schemaErr.message})`);
+          res = await callChatCompletion(messages, false);
+        }
+
         const content = res.choices?.[0]?.message?.content ?? "";
         log(`LLM raw: ${content}`);
-        const valid = extractAndValidateJson(content);
+        const valid = extractAndValidateJson(content, fallback);
         applyDecision(valid, "webllm_lfm2_5");
       } catch (err) {
         log(`LLM fallback (${err.message})`);
-        applyDecision(fallbackUtilityDecision(payload), "fallback_after_error");
+        applyDecision(fallback, "fallback_after_error");
       } finally {
         env.last_event = "idle";
         isDeciding = false;
       }
     }
 
-    // 動態載入 WebLLM（避免在未支援或預覽沙盒中阻斷頁面）
-    async function ensureWebLLMModule() {
-      if (webllmModule) return webllmModule;
-      webllmModule = await import("https://esm.run/@mlc-ai/web-llm");
-      return webllmModule;
-    }
-
     document.getElementById("loadBtn").addEventListener("click", async () => {
-      const loadBtn = document.getElementById("loadBtn");
       const modelId = document.getElementById("modelIdInput").value.trim();
       const modelUrl = document.getElementById("modelUrlInput").value.trim();
       const modelLib = document.getElementById("modelLibInput").value.trim();
 
-      if (!navigator.gpu) {
-        statusEl.textContent = "此瀏覽器不支援 WebGPU（維持本地保底）";
-        progressEl.textContent = "缺少 navigator.gpu";
-        log("WebGPU unavailable; staying on fallback_utility.");
-        return;
+      const appConfig = {
+        ...prebuiltAppConfig,
+        useIndexedDBCache: true
+      };
+
+      if (modelUrl && modelLib) {
+        appConfig.model_list = [
+          ...prebuiltAppConfig.model_list,
+          { model: modelUrl, model_id: modelId, model_lib: modelLib, vram_required_MB: 1200 }
+        ];
       }
 
-      loadBtn.disabled = true;
+      schemaSupported = true;
+      document.getElementById("loadBtn").disabled = true;
       statusEl.textContent = "載入中...";
-      progressEl.textContent = "初始化 WebLLM 模組...";
-
       try {
-        const { CreateMLCEngine, prebuiltAppConfig } = await ensureWebLLMModule();
-        const appConfig = {
-          ...prebuiltAppConfig,
-          useIndexedDBCache: true
-        };
-
-        if (modelUrl && modelLib) {
-          appConfig.model_list = [
-            ...(prebuiltAppConfig.model_list || []),
-            {
-              model: modelUrl,
-              model_id: modelId,
-              model_lib: modelLib,
-              vram_required_MB: 1200
-            }
-          ];
-        }
-
         engine = await CreateMLCEngine(modelId, {
           appConfig,
           initProgressCallback: (p) => {
             progressEl.textContent = p.text || `${Math.round((p.progress || 0) * 100)}%`;
           }
         });
-
         statusEl.textContent = `已就緒：${modelId}`;
         log(`Engine ready: ${modelId}`);
-        await runDecision();
+        runDecision();
       } catch (err) {
-        engine = null;
         statusEl.textContent = "載入失敗（維持本地保底）";
-        progressEl.textContent = "請檢查模型 URL / WASM";
         log(`Load error: ${err.message}`);
       } finally {
-        loadBtn.disabled = false;
+        document.getElementById("loadBtn").disabled = false;
       }
     });
 
-    // 環境滑桿綁定
     const bindSlider = (id, key, labelId) => {
       const el = document.getElementById(id);
       el.addEventListener("input", () => {
@@ -491,115 +429,58 @@
     bindSlider("lightSlider", "light_pct", "lightVal");
     bindSlider("hungerSlider", "hunger_pct", "hungerVal");
 
-    // 互動按鈕
     document.getElementById("feedBtn").addEventListener("click", () => {
-      for (let i = 0; i < 5; i++) {
-        pellets.push({
-          x: 160 + Math.random() * (LOGICAL_W - 320),
-          y: 20 + Math.random() * 20,
-          vy: 0.65 + Math.random() * 0.45
-        });
+      for (let i = 0; i < 4; i++) {
+        pellets.push({ x: 200 + Math.random() * 400, y: 20, vy: 0.7 + Math.random() * 0.5 });
       }
       env.last_event = "feed";
-      log("Event: feed (+5 pellets)");
       runDecision();
     });
 
     document.getElementById("tapBtn").addEventListener("click", () => {
       env.fear_pct = Math.min(100, env.fear_pct + 45);
       env.last_event = "tap";
-      fish.vx += (Math.random() > 0.5 ? 1 : -1) * 5.5;
-      fish.vy += (Math.random() - 0.5) * 4;
-      log(`Event: tap (fear=${Math.round(env.fear_pct)}%)`);
       runDecision();
     });
 
     document.getElementById("decideBtn").addEventListener("click", runDecision);
 
-    document.getElementById("clearLogBtn").addEventListener("click", () => {
-      logEl.textContent = "";
-    });
-
-    // 主渲染與物理迴圈（與 LLM 推論完全解耦）
     function loop(now) {
       env.time_sec = now / 1000;
-      env.fear_pct = Math.max(0, env.fear_pct - 0.035);
+      env.fear_pct = Math.max(0, env.fear_pct - 0.03);
 
-      // FPS 統計
-      frameCount++;
-      if (now - lastFpsTick >= 1000) {
-        fpsBadgeEl.textContent = `${frameCount} FPS`;
-        frameCount = 0;
-        lastFpsTick = now;
-      }
-
-      // 飼料下落與吃食
       for (let i = pellets.length - 1; i >= 0; i--) {
         const p = pellets[i];
-        p.y = Math.min(LOGICAL_H - 26, p.y + p.vy);
+        p.y = Math.min(canvas.height - 24, p.y + p.vy);
         const dist = Math.hypot(fish.x - p.x, fish.y - p.y);
-        if (dist < 30) {
+        if (dist < 28) {
           pellets.splice(i, 1);
           env.hunger_pct = Math.max(0, env.hunger_pct - 12);
-          document.getElementById("hungerSlider").value = Math.round(env.hunger_pct);
-          document.getElementById("hungerVal").textContent = Math.round(env.hunger_pct);
         }
       }
-      hudPelletsEl.textContent = String(pellets.length);
 
-      // 魚的移動與目標追蹤
       const activePellet = pellets[0];
-      const tx = fish.state === "SEEK_FOOD" && activePellet ? activePellet.x : fish.target_x;
-      const ty = fish.state === "SEEK_FOOD" && activePellet ? activePellet.y : fish.target_y;
+      const tx = (fish.state === "SEEK_FOOD" && activePellet) ? activePellet.x : fish.target_x;
+      const ty = (fish.state === "SEEK_FOOD" && activePellet) ? activePellet.y : fish.target_y;
 
-      const accel = fish.state === "HIDE" ? 0.0016 : 0.0009;
-      fish.vx += (tx - fish.x) * accel;
-      fish.vy += (ty - fish.y) * accel;
-      fish.vx *= 0.955;
-      fish.vy *= 0.955;
-      fish.x = Math.min(LOGICAL_W - 44, Math.max(44, fish.x + fish.vx));
-      fish.y = Math.min(LOGICAL_H - 44, Math.max(44, fish.y + fish.vy));
+      fish.vx += (tx - fish.x) * 0.0008;
+      fish.vy += (ty - fish.y) * 0.0008;
+      fish.vx *= 0.96;
+      fish.vy *= 0.96;
+      fish.x = Math.min(canvas.width - 40, Math.max(40, fish.x + fish.vx));
+      fish.y = Math.min(canvas.height - 40, Math.max(40, fish.y + fish.vy));
 
-      // 氣泡上升
-      for (const b of bubbles) {
-        b.y -= b.speed;
-        if (b.y < -10) {
-          b.y = LOGICAL_H + 10;
-          b.x = Math.random() * LOGICAL_W;
-        }
-      }
-
-      // 繪製魚缸
-      const mirror = document.getElementById("mirrorToggle").checked;
       ctx.save();
-      ctx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);
-
-      if (mirror) {
-        ctx.translate(LOGICAL_W, 0);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (document.getElementById("mirrorToggle").checked) {
+        ctx.translate(canvas.width, 0);
         ctx.scale(-1, 1);
       }
 
-      // 背景水體漸層（隨光線與水溫微調）
-      const lightFactor = 0.25 + (env.light_pct / 100) * 0.65;
-      const grad = ctx.createLinearGradient(0, 0, 0, LOGICAL_H);
-      grad.addColorStop(0, `rgba(14, 74, 110, ${lightFactor})`);
-      grad.addColorStop(1, env.temp_c > 30 ? "rgba(69, 26, 45, 0.92)" : "rgba(4, 17, 34, 0.96)");
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+      const alpha = 0.25 + (env.light_pct / 100) * 0.55;
+      ctx.fillStyle = `rgba(10, 42, 74, ${alpha})`;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-      // 氣泡
-      ctx.fillStyle = "rgba(186, 230, 253, 0.26)";
-      for (const b of bubbles) {
-        ctx.beginPath();
-        ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      // 底部砂床
-      ctx.fillStyle = "#0b192c";
-      ctx.fillRect(0, LOGICAL_H - 22, LOGICAL_W, 22);
-
-      // 飼料
       ctx.fillStyle = "#f59e0b";
       for (const p of pellets) {
         ctx.beginPath();
@@ -607,72 +488,41 @@
         ctx.fill();
       }
 
-      // 魚身與擺尾
       const wag = Math.sin(now * 0.012 * fish.tail_speed) * 10;
       const dir = fish.vx >= 0 ? 1 : -1;
-      const bodyColor =
-        fish.state === "HIDE"
-          ? "#94a3b8"
-          : fish.state === "SEEK_FOOD"
-            ? "#38bdf8"
-            : fish.state === "REST"
-              ? "#6366f1"
-              : "#22d3ee";
-
       ctx.save();
       ctx.translate(fish.x, fish.y);
       ctx.scale(dir, 1);
-
-      ctx.fillStyle = bodyColor;
+      ctx.fillStyle = "#38bdf8";
       ctx.beginPath();
       ctx.ellipse(0, 0, 26, 14, 0, 0, Math.PI * 2);
       ctx.fill();
-
       ctx.beginPath();
-      ctx.moveTo(-22, 0);
-      ctx.lineTo(-43, -13 + wag);
-      ctx.lineTo(-43, 13 + wag);
+      ctx.moveTo(-24, 0);
+      ctx.lineTo(-42, -12 + wag);
+      ctx.lineTo(-42, 12 + wag);
       ctx.closePath();
       ctx.fill();
-
-      // 魚眼
-      ctx.fillStyle = "#070d16";
-      ctx.beginPath();
-      ctx.arc(13, -3, 3.2, 0, Math.PI * 2);
-      ctx.fill();
       ctx.restore();
 
-      // 氣泡文字（反向修正鏡像，確保 45° 分光稜鏡反射後仍可讀）
       ctx.save();
-      ctx.translate(fish.x, fish.y - 30);
-      if (mirror) ctx.scale(-1, 1);
-      ctx.font = "600 13px ui-sans-serif, system-ui, sans-serif";
-      ctx.textAlign = "center";
-      const label = `[${fish.state}] ${fish.bubble}`;
-      const metrics = ctx.measureText(label);
-      const padX = 8;
-      ctx.fillStyle = "rgba(7, 13, 22, 0.72)";
-      ctx.beginPath();
-      ctx.roundRect(-(metrics.width / 2) - padX, -15, metrics.width + padX * 2, 22, 6);
-      ctx.fill();
+      ctx.translate(fish.x, fish.y - 28);
+      if (document.getElementById("mirrorToggle").checked) ctx.scale(-1, 1);
       ctx.fillStyle = "#e0f2fe";
-      ctx.fillText(label, 0, 1);
+      ctx.font = "14px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(`[${fish.state}] ${fish.bubble}`, 0, 0);
+      ctx.restore();
       ctx.restore();
 
-      ctx.restore();
-
-      // 每 6 秒自動觸發一次決策
       if (document.getElementById("autoToggle").checked && now - lastAutoAt > 6000) {
         lastAutoAt = now;
         runDecision();
       }
-
       requestAnimationFrame(loop);
     }
 
-    // 初始化保底決策並啟動動畫
     applyDecision(fallbackUtilityDecision(env), "init_fallback");
-    log("Initialized with fallback_utility. Click '載入 WebLLM' to connect LFM2.5-1.2B.");
     requestAnimationFrame(loop);
   </script>
 </body>
