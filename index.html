@@ -209,6 +209,7 @@
     let prevPellets = 0, ateMeal = false;   // 偵測「飼料從有到無」，用來觸發重新決策
     let lastAutoAt = 0;
     let schemaSupported = true;
+    let lastLatency = 0;
 
     const ALLOWED_STATES = new Set(["CRUISE", "SEEK_FOOD", "HIDE", "REST", "CURIOUS"]);
     const ALLOWED_MOODS = new Set(["calm", "hungry", "scared", "excited", "sleepy"]);
@@ -434,7 +435,7 @@
       fish.tail_speed = pace.tail;
       if (source !== "init_fallback") {
         source.startsWith("webllm") ? counts.llm++ : counts.fb++;
-        document.getElementById("countStatus").textContent = `LLM 決策 ${counts.llm} ／ 保底 ${counts.fb}`;
+        document.getElementById("countStatus").textContent = `LLM 決策 ${counts.llm} ／ 保底 ${counts.fb}` + (lastLatency ? ` ／ 上次 ${(lastLatency / 1000).toFixed(1)}s` : "");
       }
       fish.bubble = decision.bubble;
       fish.bubble_until = performance.now() + 4000;
@@ -445,7 +446,7 @@
     async function callChatCompletion(messages, useSchema) {
       const body = {
         temperature: 0.4,   // 帶點變化，魚才不會每次都做一樣的事
-        max_tokens: 150,
+        max_tokens: 80,
         messages
       };
       if (useSchema) {
@@ -458,27 +459,35 @@
       return engine.chat.completions.create(body);
     }
 
-    // 小模型看不懂「31」「70」這種裸數字該怎麼反應 → 轉成文字等級，並列出此刻「強烈」的狀況
+    // Small models can't act on raw numbers like 31 or 70 -> convert to text levels and list what is urgent now
     function describeForLLM(p) {
-      const hunger = p.hunger_pct < 25 ? "飽了" : p.hunger_pct < 50 ? "不餓" : p.hunger_pct < 75 ? "有點餓" : "很餓";
-      const fear = p.fear_pct < 20 ? "放鬆" : p.fear_pct < 45 ? "有點緊張" : p.fear_pct < 70 ? "很害怕" : "極度驚恐";
-      const water_temp = p.temp_c < 21 ? "太冷" : p.temp_c < 24 ? "偏涼" : p.temp_c <= 29 ? "舒適" : p.temp_c <= 31 ? "偏熱" : "太熱";
-      const light = p.light_pct < 20 ? "很暗" : p.light_pct < 40 ? "偏暗" : p.light_pct <= 70 ? "正常" : "很亮";
+      const hunger = p.hunger_pct < 25 ? "full" : p.hunger_pct < 50 ? "not_hungry" : p.hunger_pct < 75 ? "hungry" : "starving";
+      const fear = p.fear_pct < 20 ? "relaxed" : p.fear_pct < 45 ? "uneasy" : p.fear_pct < 70 ? "scared" : "terrified";
+      const water_temp = p.temp_c < 21 ? "too_cold" : p.temp_c < 24 ? "cool" : p.temp_c <= 29 ? "comfortable" : p.temp_c <= 31 ? "warm" : "too_hot";
+      const light = p.light_pct < 20 ? "very_dark" : p.light_pct < 40 ? "dim" : p.light_pct <= 70 ? "normal" : "bright";
       const urgent = [];
-      if (p.fear_pct >= 60) urgent.push("非常害怕，只想躲起來(HIDE)");
-      else if (p.fear_pct >= 40) urgent.push("心裡發毛，想遠離危險");
-      if (p.temp_c >= 31) urgent.push("水太熱很難受，想休息(REST)、待在底部、慢慢游");
-      if (p.temp_c <= 21) urgent.push("水太冷，動作遲鈍，想休息(REST)");
-      if (p.light_pct < 20) urgent.push("太暗，想睡覺(REST)");
-      if (p.hunger_pct >= 75) urgent.push("肚子很餓");
-      if (urgent.length === 0) urgent.push("沒什麼特別的事，隨意逛逛");
+      if (p.fear_pct >= 60) urgent.push("terrified, must hide (HIDE)");
+      else if (p.fear_pct >= 40) urgent.push("nervous, wants to get away from danger");
+      if (p.temp_c >= 31) urgent.push("water too hot, miserable, rest (REST) at the bottom, swim slowly");
+      if (p.temp_c <= 21) urgent.push("water too cold, sluggish, rest (REST)");
+      if (p.light_pct < 20) urgent.push("too dark, sleepy (REST)");
+      if (p.hunger_pct >= 75) urgent.push("very hungry");
+      if (urgent.length === 0) urgent.push("nothing special, wander freely");
       const { temp_c, light_pct, hunger_pct, fear_pct, ...rest } = p;
       return { hunger, fear, water_temp, light, urgent, ...rest };
     }
 
-    async function runDecision() {
-      if (isDeciding) { pendingDecision = true; return; }   // 決策中又發生事件：做完立刻再問一次
+    async function runDecision(opts) {
+      if (isDeciding) {
+        // 自動排程不打斷；使用者互動（敲缸/餵食/滑桿）→ 舊結果已過時，中斷它並立刻重問
+        if (!opts?.auto) {
+          pendingDecision = true;
+          try { engine?.interruptGenerate(); } catch (_) {}
+        }
+        return;
+      }
       isDeciding = true;
+      const t0 = performance.now();
       lastAutoAt = performance.now();   // 任何決策開始時都重新計時
 
       const nearest = nearestPellet();
@@ -508,28 +517,24 @@
         {
           role: "system",
           content:
-            "你是一隻小魚的大腦，根據現況決定牠下一步怎麼做。牠的個性：貪吃、有點膽小、愛好奇。只輸出一個 JSON 物件，不要任何說明文字，每個欄位都填具體的值。\n" +
-            "state：CRUISE 巡游、SEEK_FOOD 找食物、HIDE 躲藏、REST 休息、CURIOUS 好奇。\n" +
-            "zone（要去的區域）：LEFT 左側、RIGHT 右側、TOP 上方、BOTTOM 底部、CENTER 中央、NEAR_FOOD 飼料旁、HIDE_CORNER 遠處角落、AWAY_FROM_TAP 遠離被敲的地方。\n" +
-            "speed（游動速度）：SLOW、NORMAL、FAST、BURST（受驚時衝刺）。bubble：魚此刻心裡的一句話，8 字內。hold_sec：這個行為維持幾秒。\n" +
-            "判斷規則（由上往下，符合就照做）：\n" +
-            "1. fear 是「很害怕」或「極度驚恐」→ state 必須 HIDE、mood scared、speed FAST 或 BURST；剛被敲過用 AWAY_FROM_TAP，否則用 HIDE_CORNER；不吃東西。\n" +
-            "2. water_temp 是「太熱」「偏熱」「太冷」，或 light 是「很暗」→ state REST、mood sleepy、zone BOTTOM、speed SLOW。\n" +
-            "3. hunger 是「有點餓」或「很餓」且 pellets_count>0 → SEEK_FOOD、mood hungry、zone NEAR_FOOD。沒有飼料時很餓也只能 CRUISE 到處找。hunger 是「飽了」或「不餓」時，mood 絕對不能是 hungry，也不要選 SEEK_FOOD。\n" +
-            "4. 其餘情況：CRUISE 或 CURIOUS，mood calm 或 excited，zone 避開 last_zone。\n" +
-            "bubble 要符合當下感受（熱就說好熱、怕就說好怕）。urgent 列出此刻最強烈的狀況，優先處理。\n" +
-            '範例（很餓且有飼料）：{"state":"SEEK_FOOD","mood":"hungry","zone":"NEAR_FOOD","speed":"FAST","bubble":"開飯啦","hold_sec":5}\n' +
-            '範例（剛被敲缸）：{"state":"HIDE","mood":"scared","zone":"AWAY_FROM_TAP","speed":"BURST","bubble":"嚇到了","hold_sec":6}\n' +
-            '範例（fear 極度驚恐、沒被敲）：{"state":"HIDE","mood":"scared","zone":"HIDE_CORNER","speed":"FAST","bubble":"好可怕","hold_sec":8}\n' +
-            '範例（water_temp 太熱）：{"state":"REST","mood":"sleepy","zone":"BOTTOM","speed":"SLOW","bubble":"好熱喔","hold_sec":10}\n' +
-            '範例（一切正常）：{"state":"CRUISE","mood":"calm","zone":"RIGHT","speed":"SLOW","bubble":"晃晃","hold_sec":8}\n' +
-            '範例（hunger 飽了）：{"state":"CURIOUS","mood":"excited","zone":"CENTER","speed":"NORMAL","bubble":"吃飽啦","hold_sec":6}'
+            "You are the brain of a small pet fish (greedy, timid, curious). Output exactly one JSON object and nothing else. Fields: state, mood, zone, speed, bubble, hold_sec.\n" +
+            "state: CRUISE, SEEK_FOOD, HIDE, REST, CURIOUS. mood: calm, hungry, scared, excited, sleepy. speed: SLOW, NORMAL, FAST, BURST.\n" +
+            "zone: LEFT, RIGHT, TOP, BOTTOM, CENTER, NEAR_FOOD (next to pellets), HIDE_CORNER (far corner), AWAY_FROM_TAP (far from where the glass was tapped).\n" +
+            "bubble: the fish's thought in Traditional Chinese, at most 8 characters, matching its feeling. hold_sec: integer seconds.\n" +
+            "Rules, first match wins:\n" +
+            "1. fear is scared or terrified -> HIDE + scared + FAST or BURST; zone AWAY_FROM_TAP if recent_events has a tap, else HIDE_CORNER.\n" +
+            "2. water_temp is warm, too_hot or too_cold, or light is very_dark -> REST + sleepy + BOTTOM + SLOW.\n" +
+            "3. hunger is hungry or starving and pellets_count > 0 -> SEEK_FOOD + hungry + NEAR_FOOD. If hunger is full or not_hungry, mood must NOT be hungry and state must NOT be SEEK_FOOD.\n" +
+            "4. Otherwise CRUISE or CURIOUS with calm or excited, and a zone different from last_zone.\n" +
+            "urgent lists the strongest current conditions; handle them first.\n" +
+            'Example (hungry, pellets present): {"state":"SEEK_FOOD","mood":"hungry","zone":"NEAR_FOOD","speed":"FAST","bubble":"開飯啦","hold_sec":5}\n' +
+            'Example (terrified): {"state":"HIDE","mood":"scared","zone":"HIDE_CORNER","speed":"BURST","bubble":"好可怕","hold_sec":8}\n' +
+            'Example (too_hot): {"state":"REST","mood":"sleepy","zone":"BOTTOM","speed":"SLOW","bubble":"好熱喔","hold_sec":10}'
         },
         {
           role: "user",
           content:
-            "現在的狀況如下，請決定這隻魚下一步。hunger、fear、water_temp、light 是文字等級，urgent 是此刻最強烈的狀況。mood 可選 calm、hungry、scared、excited、sleepy。\n" +
-            "fish_pos 是魚的位置，food_pos 是最近飼料的位置（none 代表沒有），recent_events 是最近發生的事（tap=被敲缸、feed=被餵食、ate_food=剛吃完飼料、food_gone=飼料不見了，含位置與幾秒前），last_state 與 last_zone 是上一個決策。\n" +
+            "Current situation (hunger, fear, water_temp, light are levels; urgent = strongest current conditions):\n" +
             JSON.stringify(view)
         }
       ];
@@ -547,7 +552,10 @@
         }
 
         const content = res.choices?.[0]?.message?.content ?? "";
-        log(`LLM raw: ${content}`);
+        const ms = performance.now() - t0;
+        lastLatency = ms;
+        log(`LLM ${(ms / 1000).toFixed(1)}s raw: ${content}`);
+        if (pendingDecision) { log("結果已過時（期間又有新事件），丟棄並重問"); return; }
         const valid = extractAndValidateJson(content, fallback);
         // 一致性檢查：不餓卻回 hungry 只是照抄範例，修正情緒標籤（不改行為決定）
         if (valid.mood === "hungry" && payload.hunger_pct < 40) {
@@ -698,7 +706,7 @@
       tapTank(x, y);
     });
 
-    document.getElementById("decideBtn").addEventListener("click", runDecision);
+    document.getElementById("decideBtn").addEventListener("click", () => runDecision());
 
     function loop(now) {
       env.time_sec = now / 1000;
@@ -899,7 +907,7 @@
       // hold_sec 生效：行為維持期間不自動重新決策（餵食/敲缸/手動按鈕仍可立即打斷）
       if (document.getElementById("autoToggle").checked && now - lastAutoAt > 6000 && now >= fish.hold_until) {
         lastAutoAt = now;
-        runDecision();
+        runDecision({ auto: true });
       }
       requestAnimationFrame(loop);
     }
