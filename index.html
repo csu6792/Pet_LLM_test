@@ -25,8 +25,25 @@
       padding: 16px;
       min-height: 100vh;
     }
+    .card { min-width: 0; }                       /* 避免 grid 子項被長內容撐破版面 */
+    canvas { touch-action: manipulation; }
     @media (max-width: 900px) {
-      body { grid-template-columns: 1fr; }
+      body {
+        grid-template-columns: minmax(0, 1fr);
+        min-height: 100dvh;
+        padding: 8px;
+        gap: 10px;
+        overflow-x: hidden;
+      }
+      .card { padding: 10px; }
+      input[type="text"], select { font-size: 16px; }   /* 避免 iOS 聚焦時自動放大 */
+      button { min-height: 44px; font-size: 14px; flex: 1 1 calc(50% - 8px); }
+      .control { flex: 1 1 calc(50% - 8px); }
+      .control:has(input[type="text"]) { flex-basis: 100%; }
+      .row label.status { flex: 1 1 100%; font-size: 13px; padding: 4px 0; }
+      input[type="checkbox"] { width: 20px; height: 20px; vertical-align: middle; margin-right: 6px; }
+      input[type="range"] { height: 28px; padding: 0; }
+      pre { max-height: 160px; white-space: pre-wrap; word-break: break-all; }
     }
     .card {
       background: var(--panel);
@@ -176,7 +193,8 @@
       bubble: "游動中",
       bubble_until: 0,
       hold_until: 0,
-      heading: 0, speed: 1.2, face: 1, faceTarget: 1, phase: 0, chomp: 0
+      heading: 0, speed: 1.2, face: 1, faceTarget: 1, phase: 0, chomp: 0,
+      zone: "CENTER", zoneRepeat: 0
     };
 
     const pellets = [];
@@ -189,6 +207,60 @@
 
     const ALLOWED_STATES = new Set(["CRUISE", "SEEK_FOOD", "HIDE", "REST", "CURIOUS"]);
     const ALLOWED_MOODS = new Set(["calm", "hungry", "scared", "excited", "sleepy"]);
+    const ALLOWED_ZONES = new Set(["LEFT", "RIGHT", "TOP", "BOTTOM", "CENTER", "NEAR_FOOD", "HIDE_CORNER"]);
+
+    // ---------- 區域 → 座標：LLM 只選「去哪一類地方」，具體座標由程式決定 ----------
+    const clampV = (v, a, b) => Math.min(b, Math.max(a, v));
+    const rnd = (a, b) => a + Math.random() * (b - a);
+    const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+
+    function coarsePos(x, y) {
+      const h = x < canvas.width / 3 ? "left" : x > (canvas.width * 2) / 3 ? "right" : "center";
+      const v = y < canvas.height / 3 ? "top" : y > (canvas.height * 2) / 3 ? "bottom" : "middle";
+      return `${h}-${v}`;
+    }
+
+    function nearestPellet() {
+      let best = null, bd = Infinity;
+      for (const p of pellets) {
+        const d = Math.hypot(p.x - fish.x, p.y - fish.y);
+        if (d < bd) { bd = d; best = p; }
+      }
+      return best;
+    }
+
+    function resolveZone(zone) {
+      switch (zone) {
+        case "LEFT": return [rnd(0.15, 0.3), rnd(0.3, 0.65)];
+        case "RIGHT": return [rnd(0.7, 0.85), rnd(0.3, 0.65)];
+        case "TOP": return [rnd(0.3, 0.7), rnd(0.18, 0.3)];
+        case "BOTTOM": return [rnd(0.3, 0.7), rnd(0.72, 0.82)];
+        case "NEAR_FOOD": {
+          const p = nearestPellet();
+          if (p) return [clampV(p.x / canvas.width, 0.1, 0.9), clampV(p.y / canvas.height, 0.15, 0.85)];
+          return [0.5, 0.45];
+        }
+        case "HIDE_CORNER":   // 躲到離自己較遠的那一側底角
+          return [fish.x < canvas.width / 2 ? rnd(0.82, 0.9) : rnd(0.1, 0.18), rnd(0.72, 0.82)];
+        default: return [rnd(0.4, 0.6), rnd(0.38, 0.52)];
+      }
+    }
+
+    // 合理性檢查：不管 LLM 還是保底給的區域，都先和狀態、場景對得上再轉成座標
+    function finalizeDecision(d) {
+      let zone = ALLOWED_ZONES.has(d.zone) ? d.zone : "CENTER";
+      const hasFood = pellets.length > 0;
+      if (zone === "NEAR_FOOD" && !hasFood) zone = "CENTER";
+      if (d.state === "SEEK_FOOD") zone = hasFood ? "NEAR_FOOD" : (zone === "HIDE_CORNER" ? "CENTER" : zone);
+      if (d.state === "HIDE") zone = "HIDE_CORNER";
+      if (d.state === "REST" && zone !== "BOTTOM" && zone !== "HIDE_CORNER") zone = "BOTTOM";
+      // 巡游/好奇不要第三次連續選同一區，避免原地打轉
+      if ((d.state === "CRUISE" || d.state === "CURIOUS") && zone === fish.zone && fish.zoneRepeat >= 1) {
+        zone = pick(["LEFT", "RIGHT", "TOP", "CENTER", "BOTTOM"].filter((z) => z !== zone));
+      }
+      const [nx, ny] = resolveZone(zone);
+      return { ...d, zone, target_norm: [Number(nx.toFixed(2)), Number(ny.toFixed(2))] };
+    }
 
     const DECISION_SCHEMA = {
       type: "object",
@@ -196,17 +268,12 @@
       properties: {
         state: { type: "string", enum: ["CRUISE", "SEEK_FOOD", "HIDE", "REST", "CURIOUS"] },
         mood: { type: "string", enum: ["calm", "hungry", "scared", "excited", "sleepy"] },
-        target_norm: {
-          type: "array",
-          items: { type: "number", minimum: 0.1, maximum: 0.9 },
-          minItems: 2,
-          maxItems: 2
-        },
+        zone: { type: "string", enum: ["LEFT", "RIGHT", "TOP", "BOTTOM", "CENTER", "NEAR_FOOD", "HIDE_CORNER"] },
         tail_speed: { type: "number", minimum: 0.2, maximum: 3.0 },
         bubble: { type: "string", maxLength: 10 },
         hold_sec: { type: "number", minimum: 2, maximum: 12 }
       },
-      required: ["state", "mood", "target_norm", "tail_speed", "bubble", "hold_sec"]
+      required: ["state", "mood", "zone", "tail_speed", "bubble", "hold_sec"]
     };
 
     const logEl = document.getElementById("logOut");
@@ -272,10 +339,10 @@
       return {
         state: bestState,
         mood: bestState === "HIDE" ? "scared" : bestState === "SEEK_FOOD" ? "hungry" : bestState === "REST" ? "sleepy" : "calm",
-        target_norm: [
-          bestState === "HIDE" ? 0.15 : bestState === "SEEK_FOOD" ? 0.65 : 0.5,
-          bestState === "REST" ? 0.8 : 0.45
-        ],
+        zone: bestState === "SEEK_FOOD" ? (pellets.length > 0 ? "NEAR_FOOD" : "CENTER")
+          : bestState === "HIDE" ? "HIDE_CORNER"
+          : bestState === "REST" ? "BOTTOM"
+          : pick(["LEFT", "RIGHT", "TOP", "CENTER"]),
         tail_speed: bestState === "HIDE" ? 2.4 : bestState === "REST" ? 0.4 : 1.1,
         bubble: bestState === "SEEK_FOOD" ? "有飼料！" : bestState === "HIDE" ? "先躲一下" : "咕嚕",
         hold_sec: 4
@@ -291,9 +358,8 @@
       const state = ALLOWED_STATES.has(rawState) ? rawState : fallbackState.state;
       const mood = ALLOWED_MOODS.has(rawMood) ? rawMood : fallbackState.mood;
 
-      const arr = Array.isArray(parsed.target_norm) ? parsed.target_norm : [];
-      const tx = toNum(arr[0], fallbackState.target_norm[0], 0.1, 0.9);
-      const ty = toNum(arr[1], fallbackState.target_norm[1], 0.15, 0.85);
+      const rawZone = String(parsed.zone ?? "").toUpperCase().replace(/[\s-]+/g, "_");
+      const zone = ALLOWED_ZONES.has(rawZone) ? rawZone : fallbackState.zone;
 
       let bubble = String(parsed.bubble ?? "").trim();
       if (!bubble || bubble.includes("<=") || bubble.includes("字")) {
@@ -304,14 +370,17 @@
       return {
         state,
         mood,
-        target_norm: [Number(tx.toFixed(2)), Number(ty.toFixed(2))],
+        zone,
         tail_speed: Number(toNum(parsed.tail_speed, fallbackState.tail_speed, 0.2, 3.0).toFixed(1)),
         bubble,
         hold_sec: Math.round(toNum(parsed.hold_sec, fallbackState.hold_sec, 2, 12))
       };
     }
 
-    function applyDecision(decision, source) {
+    function applyDecision(rawDecision, source) {
+      const decision = finalizeDecision(rawDecision);
+      fish.zoneRepeat = decision.zone === fish.zone ? fish.zoneRepeat + 1 : 0;
+      fish.zone = decision.zone;
       fish.state = decision.state;
       fish.mood = decision.mood;
       fish.target_x = decision.target_norm[0] * canvas.width;
@@ -346,7 +415,10 @@
       const payload = {
         ...env,
         pellets_count: pellets.length,
-        current_fish_state: fish.state
+        current_fish_state: fish.state,
+        fish_pos: coarsePos(fish.x, fish.y),
+        food_pos: nearestPellet() ? coarsePos(nearestPellet().x, nearestPellet().y) : "none",
+        last_zone: fish.zone
       };
       const fallback = fallbackUtilityDecision(payload);
 
@@ -360,16 +432,19 @@
         {
           role: "system",
           content:
-            "你是桌面 AI 魚缸的行為決策器。只輸出一個 JSON 物件，不要任何說明文字。每個欄位都要填一個具體的值，數字就寫單一數字。\n" +
-            "規則：飢餓度高或有飼料 → SEEK_FOOD；fear_pct 高 → HIDE；光線很低 → REST；其餘 CRUISE 或 CURIOUS。\n" +
-            '範例一：{"state":"SEEK_FOOD","mood":"hungry","target_norm":[0.65,0.45],"tail_speed":1.6,"bubble":"開飯啦","hold_sec":5}\n' +
-            '範例二：{"state":"HIDE","mood":"scared","target_norm":[0.15,0.72],"tail_speed":2.4,"bubble":"嚇到了","hold_sec":8}'
+            "你是桌面 AI 魚缸的行為決策器。只輸出一個 JSON 物件，不要任何說明文字，每個欄位都填一個具體的值。\n" +
+            "state：CRUISE 巡游、SEEK_FOOD 找食物、HIDE 躲藏、REST 休息、CURIOUS 好奇。\n" +
+            "zone（要去的區域）：LEFT 左側、RIGHT 右側、TOP 上方、BOTTOM 底部、CENTER 中央、NEAR_FOOD 飼料旁、HIDE_CORNER 角落躲藏。\n" +
+            "規則：有飼料且餓 → SEEK_FOOD + NEAR_FOOD；fear_pct 高 → HIDE + HIDE_CORNER；光線很低或太熱 → REST + BOTTOM；其餘 CRUISE 或 CURIOUS，並選和 last_zone 不同的區域。\n" +
+            '範例一：{"state":"SEEK_FOOD","mood":"hungry","zone":"NEAR_FOOD","tail_speed":1.6,"bubble":"開飯啦","hold_sec":5}\n' +
+            '範例二：{"state":"HIDE","mood":"scared","zone":"HIDE_CORNER","tail_speed":2.4,"bubble":"嚇到了","hold_sec":8}\n' +
+            '範例三：{"state":"CRUISE","mood":"calm","zone":"RIGHT","tail_speed":1.0,"bubble":"晃晃","hold_sec":6}'
         },
         {
           role: "user",
           content:
-            "目前環境如下，請輸出這隻魚下一步行為的 JSON。" +
-            "state 可選 CRUISE、SEEK_FOOD、HIDE、REST、CURIOUS；mood 可選 calm、hungry、scared、excited、sleepy。\n" +
+            "目前狀態如下，請輸出這隻魚下一步行為的 JSON。mood 可選 calm、hungry、scared、excited、sleepy。\n" +
+            "fish_pos 是魚現在的位置，food_pos 是最近飼料的位置（none 代表沒有），last_zone 是上次去的區域。\n" +
             JSON.stringify(payload)
         }
       ];
