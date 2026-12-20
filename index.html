@@ -206,6 +206,7 @@
     let engine = null;
     let isDeciding = false;
     let pendingDecision = false;
+    let prevPellets = 0, ateMeal = false;   // 偵測「飼料從有到無」，用來觸發重新決策
     let lastAutoAt = 0;
     let schemaSupported = true;
 
@@ -492,16 +493,17 @@
             "state：CRUISE 巡游、SEEK_FOOD 找食物、HIDE 躲藏、REST 休息、CURIOUS 好奇。\n" +
             "zone（要去的區域）：LEFT 左側、RIGHT 右側、TOP 上方、BOTTOM 底部、CENTER 中央、NEAR_FOOD 飼料旁、HIDE_CORNER 遠處角落、AWAY_FROM_TAP 遠離被敲的地方。\n" +
             "speed（游動速度）：SLOW、NORMAL、FAST、BURST（受驚時衝刺）。bubble：魚此刻心裡的一句話，8 字內。hold_sec：這個行為維持幾秒。\n" +
-            "判斷參考：越餓越想吃，餓的時候看到飼料會衝過去；剛被敲過會害怕，想離被敲的地方遠一點、不敢吃東西；太暗或太熱想休息；沒事就隨意逛逛，別老是選 last_zone。\n" +
+            "判斷參考：越餓越想吃，餓的時候看到飼料會衝過去，吃飽了（hunger_pct 很低）就不要再選 hungry 或 SEEK_FOOD；剛被敲過會害怕，想離被敲的地方遠一點、不敢吃東西；太暗或太熱想休息；沒事就隨意逛逛，別老是選 last_zone。\n" +
             '範例一：{"state":"SEEK_FOOD","mood":"hungry","zone":"NEAR_FOOD","speed":"FAST","bubble":"開飯啦","hold_sec":5}\n' +
             '範例二：{"state":"HIDE","mood":"scared","zone":"AWAY_FROM_TAP","speed":"BURST","bubble":"嚇到了","hold_sec":6}\n' +
-            '範例三：{"state":"CRUISE","mood":"calm","zone":"RIGHT","speed":"SLOW","bubble":"晃晃","hold_sec":8}'
+            '範例三：{"state":"CRUISE","mood":"calm","zone":"RIGHT","speed":"SLOW","bubble":"晃晃","hold_sec":8}\n' +
+            '範例四：{"state":"CURIOUS","mood":"excited","zone":"CENTER","speed":"NORMAL","bubble":"吃飽啦","hold_sec":6}'
         },
         {
           role: "user",
           content:
             "現在的狀況如下，請決定這隻魚下一步。mood 可選 calm、hungry、scared、excited、sleepy。\n" +
-            "fish_pos 是魚的位置，food_pos 是最近飼料的位置（none 代表沒有），recent_events 是最近發生的事（tap=被敲缸、feed=被餵食，含位置與幾秒前），last_state 與 last_zone 是上一個決策。\n" +
+            "fish_pos 是魚的位置，food_pos 是最近飼料的位置（none 代表沒有），recent_events 是最近發生的事（tap=被敲缸、feed=被餵食、ate_food=剛吃完飼料、food_gone=飼料不見了，含位置與幾秒前），last_state 與 last_zone 是上一個決策。\n" +
             JSON.stringify(payload)
         }
       ];
@@ -571,11 +573,19 @@
       }
     });
 
+    // 使用者拉滑桿改環境（飢餓、水溫…）：停手 0.7 秒後請 LLM 重新決策，並順延自動排程
+    let envTimer = null;
+    function scheduleEnvDecision() {
+      clearTimeout(envTimer);
+      envTimer = setTimeout(() => { lastAutoAt = performance.now(); runDecision(); }, 700);
+    }
+
     const bindSlider = (id, key, labelId) => {
       const el = document.getElementById(id);
       el.addEventListener("input", () => {
         env[key] = Number(el.value);
         document.getElementById(labelId).textContent = el.value;
+        scheduleEnvDecision();
       });
     };
     bindSlider("tempSlider", "temp_c", "tempVal");
@@ -684,11 +694,19 @@
           pellets.splice(i, 1);
           env.hunger_pct = Math.max(0, env.hunger_pct - 12);
           fish.chomp = 1;
+          ateMeal = true;
         } else if (p.life > 1800) {
           pellets.splice(i, 1);
         }
       }
       fish.chomp = Math.max(0, fish.chomp - 0.06);
+      // 飼料吃完（或溶解消失）是狀況大改變，立刻請 LLM 重新決策，不等下一個 6 秒
+      if (prevPellets > 0 && pellets.length === 0) {
+        pushEvent(ateMeal ? "ate_food" : "food_gone", fish.x, fish.y);
+        ateMeal = false;
+        runDecision();
+      }
+      prevPellets = pellets.length;
 
       // ---------- 本地反射層：感知 → 目標（不經過 LLM） ----------
       let nearest = null, nd = Infinity;
