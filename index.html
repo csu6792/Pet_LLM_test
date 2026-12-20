@@ -104,6 +104,7 @@
       <label class="status"><input type="checkbox" id="mirrorToggle" checked /> 45° 稜鏡水平鏡像</label>
       <label class="status"><input type="checkbox" id="autoToggle" checked /> 自動每 6 秒決策</label>
       <label class="status"><input type="checkbox" id="schemaToggle" checked /> 嘗試 JSON Schema</label>
+      <label class="status"><input type="checkbox" id="debugToggle" /> 顯示狀態除錯</label>
     </div>
     <div class="row">
       <div class="control">
@@ -117,6 +118,10 @@
       <div class="control">
         <span>飢餓度 (%): <strong id="hungerVal">60</strong></span>
         <input id="hungerSlider" type="range" min="0" max="100" value="60" />
+      </div>
+      <div class="control">
+        <span>恐懼度 (%): <strong id="fearVal">10</strong></span>
+        <input id="fearSlider" type="range" min="0" max="100" value="10" />
       </div>
     </div>
   </section>
@@ -169,10 +174,14 @@
       mood: "calm",
       tail_speed: 1.0,
       bubble: "游動中",
-      hold_until: 0
+      bubble_until: 0,
+      hold_until: 0,
+      heading: 0, speed: 1.2, face: 1, faceTarget: 1, phase: 0, chomp: 0
     };
 
     const pellets = [];
+    // 本地反射（敲缸受驚等）：在 until 之前覆蓋目標與速度，不必等 LLM
+    const reflex = { until: 0, tx: 0, ty: 0, k: 1 };
     let engine = null;
     let isDeciding = false;
     let lastAutoAt = 0;
@@ -215,7 +224,8 @@
         return Math.min(max, Math.max(min, val));
       }
       if (typeof val === "string") {
-        // 處理模型偶爾吐出 "0.2-3.0" 或 "2-12" 這類區間字串
+        // "0.2-3.0"、"2-12" 這類區間字串是抄規格，不採用；單一數字字串才取值
+        if (/\d\s*-\s*\d/.test(val)) return fallback;
         const m = val.match(/-?\d+(?:\.\d+)?/);
         if (m) {
           const n = Number(m[0]);
@@ -236,11 +246,15 @@
       if (!match) throw new Error("No JSON object found");
       out = match[0];
 
-      // 修正數值欄位或陣列中未加引號的範圍表示法（如 0.1-0.9 -> 0.1, 2-12 -> 2）
+      // 未加引號的範圍表示法（0.1-0.9、2-12、0.2-3.0）代表模型只是抄了規格、不是真的決策。
+      // 一律換成 null，讓 extractAndValidateJson 對該欄位個別回退到保底值。
+      // （舊版正則漏掉 `[0.1-0.9` 這種緊接在 `[` 後的第一個元素，才會 Expected ']'）
       out = out.replace(
-        /(:\s*|,\s*\[?\s*)(-?\d+(?:\.\d+)?)\s*-\s*-?\d+(?:\.\d+)?(?=\s*(?:,|\]|\}))/g,
-        "$1$2"
+        /-?\d+(?:\.\d+)?\s*-\s*\d+(?:\.\d+)?(?=\s*[,\]}])/g,
+        "null"
       );
+      // 未加引號的 <=8字 之類殘渣
+      out = out.replace(/:\s*<[^,}\]"]*(?=\s*[,}])/g, ": null");
       // 去掉尾隨逗號
       out = out.replace(/,\s*([}\]])/g, "$1");
       return out;
@@ -304,6 +318,7 @@
       fish.target_y = decision.target_norm[1] * canvas.height;
       fish.tail_speed = decision.tail_speed;
       fish.bubble = decision.bubble;
+      fish.bubble_until = performance.now() + 4000;
       fish.hold_until = performance.now() + decision.hold_sec * 1000;
       jsonEl.textContent = JSON.stringify({ source, ...decision }, null, 2);
     }
@@ -317,7 +332,8 @@
       if (useSchema) {
         body.response_format = {
           type: "json_object",
-          schema: DECISION_SCHEMA
+          // WebLLM 的 schema 欄位必須是「字串」，傳物件會被拒絕或忽略，導致沒有受限解碼
+          schema: JSON.stringify(DECISION_SCHEMA)
         };
       }
       return engine.chat.completions.create(body);
@@ -344,13 +360,16 @@
         {
           role: "system",
           content:
-            "你是桌面 AI 魚缸的行為決策器。只輸出單一合法 JSON 物件，嚴禁輸出範圍寫法（如 0.1-0.9 或 2-12）或說明文字。" +
-            '範例：{"state":"SEEK_FOOD","mood":"hungry","target_norm":[0.65,0.45],"tail_speed":1.6,"bubble":"開飯啦","hold_sec":5}'
+            "你是桌面 AI 魚缸的行為決策器。只輸出一個 JSON 物件，不要任何說明文字。每個欄位都要填一個具體的值，數字就寫單一數字。\n" +
+            "規則：飢餓度高或有飼料 → SEEK_FOOD；fear_pct 高 → HIDE；光線很低 → REST；其餘 CRUISE 或 CURIOUS。\n" +
+            '範例一：{"state":"SEEK_FOOD","mood":"hungry","target_norm":[0.65,0.45],"tail_speed":1.6,"bubble":"開飯啦","hold_sec":5}\n' +
+            '範例二：{"state":"HIDE","mood":"scared","target_norm":[0.15,0.72],"tail_speed":2.4,"bubble":"嚇到了","hold_sec":8}'
         },
         {
           role: "user",
           content:
-            `請依環境填入具體數值（state 限 CRUISE/SEEK_FOOD/HIDE/REST/CURIOUS，mood 限 calm/hungry/scared/excited/sleepy，bubble 限 1~8 字）：` +
+            "目前環境如下，請輸出這隻魚下一步行為的 JSON。" +
+            "state 可選 CRUISE、SEEK_FOOD、HIDE、REST、CURIOUS；mood 可選 calm、hungry、scared、excited、sleepy。\n" +
             JSON.stringify(payload)
         }
       ];
@@ -428,18 +447,49 @@
     bindSlider("tempSlider", "temp_c", "tempVal");
     bindSlider("lightSlider", "light_pct", "lightVal");
     bindSlider("hungerSlider", "hunger_pct", "hungerVal");
+    bindSlider("fearSlider", "fear_pct", "fearVal");
+
+    // 程式更動數值時同步滑桿（使用者正在拖曳時不覆蓋）
+    const sliderCache = {};
+    function syncSlider(id, labelId, v) {
+      const c = sliderCache[id] ??= { el: document.getElementById(id), lb: document.getElementById(labelId) };
+      const r = Math.round(v);
+      if (Number(c.el.value) !== r && document.activeElement !== c.el) {
+        c.el.value = r;
+        c.lb.textContent = r;
+      }
+    }
 
     document.getElementById("feedBtn").addEventListener("click", () => {
       for (let i = 0; i < 4; i++) {
-        pellets.push({ x: 200 + Math.random() * 400, y: 20, vy: 0.7 + Math.random() * 0.5 });
+        pellets.push({ x: 200 + Math.random() * 400, y: 20, vy: 0.7 + Math.random() * 0.5, ph: Math.random() * 6.28 });
       }
       env.last_event = "feed";
+      // 本地反射：魚立刻注意到飼料（餓就衝過去，不餓就好奇地靠近看看）
+      if (fish.state !== "HIDE") {
+        const t = performance.now();
+        fish.state = env.hunger_pct > 35 ? "SEEK_FOOD" : "CURIOUS";
+        fish.target_x = pellets[0].x;
+        fish.target_y = canvas.height * 0.4;
+        fish.bubble = "有東西！";
+        fish.bubble_until = t + 2500;
+        fish.hold_until = t + 2500;
+      }
       runDecision();
     });
 
     document.getElementById("tapBtn").addEventListener("click", () => {
       env.fear_pct = Math.min(100, env.fear_pct + 45);
       env.last_event = "tap";
+      // 本地反射：立刻受驚爆衝到對側，LLM 之後再決定要躲多久
+      const t = performance.now();
+      reflex.until = t + 1200;
+      reflex.tx = fish.x < canvas.width / 2 ? canvas.width * (0.78 + Math.random() * 0.12) : canvas.width * (0.1 + Math.random() * 0.12);
+      reflex.ty = canvas.height * (0.2 + Math.random() * 0.6);
+      reflex.k = 2.4;
+      fish.speed = Math.max(fish.speed, 3.5);
+      fish.bubble = "嚇！";
+      fish.bubble_until = t + 1200;
       runDecision();
     });
 
@@ -448,38 +498,98 @@
     function loop(now) {
       env.time_sec = now / 1000;
       env.fear_pct = Math.max(0, env.fear_pct - 0.03);
+      // 飢餓隨時間上升（約 7 分鐘從 0 餓到 100），並同步滑桿顯示
+      env.hunger_pct = Math.min(100, env.hunger_pct + 0.004);
+      syncSlider("hungerSlider", "hungerVal", env.hunger_pct);
+      syncSlider("fearSlider", "fearVal", env.fear_pct);
 
+      const W = canvas.width, H = canvas.height;
+      const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+      const mirror = document.getElementById("mirrorToggle").checked;
+      const reflexOn = now < reflex.until;
+
+      // ---------- 飼料：緩慢下沉＋左右飄、嘴巴碰到才吃、30 秒後溶解 ----------
+      const mouthX = fish.x + Math.cos(fish.heading) * 24;
+      const mouthY = fish.y + Math.sin(fish.heading) * 24;
       for (let i = pellets.length - 1; i >= 0; i--) {
         const p = pellets[i];
-        p.y = Math.min(canvas.height - 24, p.y + p.vy);
-        const dist = Math.hypot(fish.x - p.x, fish.y - p.y);
-        if (dist < 28) {
+        p.life = (p.life || 0) + 1;
+        p.y = Math.min(H - 24, p.y + p.vy * 0.8);
+        if (p.y < H - 24) p.x += Math.sin(now * 0.003 + (p.ph || 0)) * 0.25;
+        if (Math.hypot(mouthX - p.x, mouthY - p.y) < 20) {
           pellets.splice(i, 1);
           env.hunger_pct = Math.max(0, env.hunger_pct - 12);
+          fish.chomp = 1;
+        } else if (p.life > 1800) {
+          pellets.splice(i, 1);
         }
       }
+      fish.chomp = Math.max(0, fish.chomp - 0.06);
 
-      const activePellet = pellets[0];
-      const tx = (fish.state === "SEEK_FOOD" && activePellet) ? activePellet.x : fish.target_x;
-      const ty = (fish.state === "SEEK_FOOD" && activePellet) ? activePellet.y : fish.target_y;
+      // ---------- 本地反射層：感知 → 目標（不經過 LLM） ----------
+      let nearest = null, nd = Infinity;
+      for (const p of pellets) {
+        const d = Math.hypot(p.x - fish.x, p.y - fish.y);
+        if (d < nd) { nd = d; nearest = p; }
+      }
+      // 看得到飼料且肚子餓（或 LLM 說要找食物）就直接游過去
+      const chasing = !reflexOn && nearest && fish.state !== "HIDE" &&
+        (fish.state === "SEEK_FOOD" || (env.hunger_pct > 40 && nd < 260));
 
-      fish.vx += (tx - fish.x) * 0.0008;
-      fish.vy += (ty - fish.y) * 0.0008;
-      fish.vx *= 0.96;
-      fish.vy *= 0.96;
-      fish.x = Math.min(canvas.width - 40, Math.max(40, fish.x + fish.vx));
-      fish.y = Math.min(canvas.height - 40, Math.max(40, fish.y + fish.vy));
+      let tx = fish.target_x, ty = fish.target_y;
+      if (reflexOn) {
+        tx = reflex.tx; ty = reflex.ty;
+      } else if (chasing) {
+        tx = nearest.x; ty = nearest.y;
+      } else if (fish.state === "CRUISE") {
+        tx += Math.sin(now * 0.0006) * 140;
+        ty += Math.sin(now * 0.00037) * 30;
+      } else if (fish.state === "CURIOUS") {
+        tx += Math.sin(now * 0.0018) * 70;
+        ty += Math.cos(now * 0.0013) * 45;
+      }
+      tx = clamp(tx, 60, W - 60);
+      ty = clamp(ty, 60, H - 60);
 
+      // ---------- 轉向式移動：有最大速度、最大轉角，到站減速 ----------
+      const tempK = 0.6 + ((env.temp_c - 18) / 16) * 0.8;
+      const stateK = { HIDE: 1.6, SEEK_FOOD: 1.2, CURIOUS: 1.0, CRUISE: 0.8, REST: 0.35 }[fish.state] ?? 1;
+      const maxSpeed = 2.2 * tempK * stateK * (reflexOn ? reflex.k : 1);
+      const dx = tx - fish.x, dy = ty - fish.y;
+      const dist = Math.hypot(dx, dy);
+      const hover = dist < 30 && !chasing && !reflexOn;   // 到了就懸停，不繞圈
+
+      let diff = Math.atan2(dy, dx) - fish.heading;
+      diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+      const turnRate = (reflexOn ? 0.18 : fish.state === "HIDE" ? 0.08 : 0.04) * (0.6 + 0.4 * tempK);
+      if (!hover) fish.heading += clamp(diff, -turnRate, turnRate);
+
+      const arrive = chasing ? Math.max(0.5, Math.min(1, dist / 60)) : Math.min(1, dist / 120);
+      let wantSpeed = hover ? 0.08 : Math.max(0.3 * tempK, maxSpeed * arrive);
+      wantSpeed *= 1 - 0.5 * Math.min(1, Math.abs(diff) / 1.5);   // 大轉彎先減速
+      fish.speed += (wantSpeed - fish.speed) * (reflexOn ? 0.15 : 0.04);
+
+      fish.vx = Math.cos(fish.heading) * fish.speed;
+      fish.vy = Math.sin(fish.heading) * fish.speed;
+      fish.x = clamp(fish.x + fish.vx, 40, W - 40);
+      fish.y = clamp(fish.y + fish.vy, 40, H - 40);
+
+      // 尾巴相位：游得越快擺得越快；左右朝向用平滑翻面（有轉身的感覺）
+      fish.phase += (0.10 + fish.speed * 0.12) * fish.tail_speed;
+      if (Math.abs(fish.vx) > 0.15) fish.faceTarget = Math.sign(fish.vx);
+      fish.face += (fish.faceTarget - fish.face) * 0.15;
+
+      // ---------- 繪製 ----------
       ctx.save();
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      if (document.getElementById("mirrorToggle").checked) {
-        ctx.translate(canvas.width, 0);
+      ctx.clearRect(0, 0, W, H);
+      if (mirror) {
+        ctx.translate(W, 0);
         ctx.scale(-1, 1);
       }
 
       const alpha = 0.25 + (env.light_pct / 100) * 0.55;
       ctx.fillStyle = `rgba(10, 42, 74, ${alpha})`;
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillRect(0, 0, W, H);
 
       ctx.fillStyle = "#f59e0b";
       for (const p of pellets) {
@@ -488,34 +598,81 @@
         ctx.fill();
       }
 
-      const wag = Math.sin(now * 0.012 * fish.tail_speed) * 10;
-      const dir = fish.vx >= 0 ? 1 : -1;
+      // 魚身：沿脊椎取點，側向位移隨相位往尾巴傳遞（身體會彎）
+      const amp = 3 + fish.speed * 2.2;
+      const N = 14;
+      const bx = (t) => 28 - 58 * t;
+      const by = (t) => Math.sin(fish.phase - t * 3.2) * amp * Math.pow(t, 1.4);
+      const bw = (t) => 14 * Math.sin(Math.PI * Math.pow(t, 0.75)) + 3 * t;
+
       ctx.save();
       ctx.translate(fish.x, fish.y);
-      ctx.scale(dir, 1);
-      ctx.fillStyle = "#38bdf8";
+      const pitch = clamp(Math.atan2(fish.vy, Math.abs(fish.vx) + 0.001), -0.7, 0.7);
+      ctx.rotate(pitch * (fish.face >= 0 ? 1 : -1));
+      ctx.scale(fish.face * (1 + 0.1 * fish.chomp), 1 - 0.06 * fish.chomp);
+
+      // 背鰭、胸鰭（先畫，墊在身體後面／上面）
+      ctx.fillStyle = "#0ea5e9";
       ctx.beginPath();
-      ctx.ellipse(0, 0, 26, 14, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.beginPath();
-      ctx.moveTo(-24, 0);
-      ctx.lineTo(-42, -12 + wag);
-      ctx.lineTo(-42, 12 + wag);
+      ctx.moveTo(bx(0.3), by(0.3) - bw(0.3) + 2);
+      ctx.lineTo(bx(0.5), by(0.5) - bw(0.5) - 11);
+      ctx.lineTo(bx(0.65), by(0.65) - bw(0.65) + 2);
       ctx.closePath();
       ctx.fill();
+
+      // 身體＋尾鰭一筆畫
+      ctx.fillStyle = "#38bdf8";
+      ctx.beginPath();
+      ctx.moveTo(bx(0), by(0));
+      for (let i = 1; i <= N; i++) { const t = i / N; ctx.lineTo(bx(t), by(t) - bw(t)); }
+      const ty1 = by(1), tailX = bx(1);
+      ctx.lineTo(tailX - 18, ty1 + ty1 * 0.4 - 13);
+      ctx.lineTo(tailX - 12, ty1 + ty1 * 0.4);
+      ctx.lineTo(tailX - 18, ty1 + ty1 * 0.4 + 13);
+      for (let i = N; i >= 1; i--) { const t = i / N; ctx.lineTo(bx(t), by(t) + bw(t)); }
+      ctx.closePath();
+      ctx.fill();
+
+      // 肚子淡色
+      ctx.fillStyle = "rgba(224, 242, 254, 0.35)";
+      ctx.beginPath();
+      ctx.moveTo(bx(0.1), by(0.1) + bw(0.1) * 0.2);
+      for (let i = 2; i <= 9; i++) { const t = i / N; ctx.lineTo(bx(t), by(t) + bw(t) * 0.2); }
+      for (let i = 9; i >= 2; i--) { const t = i / N; ctx.lineTo(bx(t), by(t) + bw(t) * 0.95); }
+      ctx.closePath();
+      ctx.fill();
+
+      // 胸鰭輕輕搧動
+      ctx.fillStyle = "#0ea5e9";
+      ctx.beginPath();
+      ctx.ellipse(bx(0.32), by(0.32) + bw(0.32) * 0.35, 8, 3.5, 0.5 + Math.sin(fish.phase * 0.5) * 0.35, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 眼睛
+      ctx.fillStyle = "#f8fafc";
+      ctx.beginPath(); ctx.arc(bx(0.1), by(0.1) - 3, 3.4, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#0b1220";
+      ctx.beginPath(); ctx.arc(bx(0.1) + 0.8, by(0.1) - 3, 1.7, 0, Math.PI * 2); ctx.fill();
       ctx.restore();
 
-      ctx.save();
-      ctx.translate(fish.x, fish.y - 28);
-      if (document.getElementById("mirrorToggle").checked) ctx.scale(-1, 1);
-      ctx.fillStyle = "#e0f2fe";
-      ctx.font = "14px sans-serif";
-      ctx.textAlign = "center";
-      ctx.fillText(`[${fish.state}] ${fish.bubble}`, 0, 0);
-      ctx.restore();
+      // 氣泡文字：平常只在決策後短暫顯示並淡出；勾選「顯示狀態除錯」才常駐並帶狀態代碼
+      const showDebug = document.getElementById("debugToggle").checked;
+      const bubbleLeft = fish.bubble_until - now;
+      if (showDebug || bubbleLeft > 0) {
+        ctx.save();
+        ctx.translate(fish.x, fish.y - 32);
+        if (mirror) ctx.scale(-1, 1);
+        ctx.globalAlpha = showDebug ? 1 : Math.min(1, bubbleLeft / 600);
+        ctx.fillStyle = "#e0f2fe";
+        ctx.font = "14px sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText(showDebug ? `[${fish.state}] ${fish.bubble}` : fish.bubble, 0, 0);
+        ctx.restore();
+      }
       ctx.restore();
 
-      if (document.getElementById("autoToggle").checked && now - lastAutoAt > 6000) {
+      // hold_sec 生效：行為維持期間不自動重新決策（餵食/敲缸/手動按鈕仍可立即打斷）
+      if (document.getElementById("autoToggle").checked && now - lastAutoAt > 6000 && now >= fish.hold_until) {
         lastAutoAt = now;
         runDecision();
       }
