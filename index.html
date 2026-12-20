@@ -460,6 +460,7 @@
     async function runDecision() {
       if (isDeciding) { pendingDecision = true; return; }   // 決策中又發生事件：做完立刻再問一次
       isDeciding = true;
+      lastAutoAt = performance.now();   // 任何決策開始時都重新計時
 
       const nearest = nearestPellet();
       const payload = {
@@ -527,6 +528,7 @@
       } finally {
         env.last_event = "idle";
         isDeciding = false;
+        lastAutoAt = performance.now();   // 以「決策完成」起算 6 秒，不被 LLM 延遲吃掉
         if (pendingDecision) { pendingDecision = false; runDecision(); }
       }
     }
@@ -598,6 +600,7 @@
       }
       env.last_event = "feed";
       pushEvent("feed", pellets[0].x, 20);
+      lastAutoAt = performance.now();   // 互動即時決策，自動排程順延 6 秒
       // 反射輔助才會由程式直接讓魚轉向飼料；預設交給 LLM
       if (document.getElementById("reflexToggle").checked && fish.state !== "HIDE") {
         const t = performance.now();
@@ -621,6 +624,7 @@
       fish.lastTap = { x, y, t };
       ripples.push({ x, y, t });
       pushEvent("tap", x, y);
+      lastAutoAt = performance.now();   // 互動即時決策，自動排程順延 6 秒
 
       if (document.getElementById("reflexToggle").checked) {
         // 反射輔助：不等 LLM，立刻猛轉向衝刺並躲藏，LLM 之後再接手
