@@ -26,7 +26,7 @@
       min-height: 100vh;
     }
     .card { min-width: 0; }                       /* 避免 grid 子項被長內容撐破版面 */
-    canvas { touch-action: manipulation; }
+    canvas { touch-action: manipulation; cursor: pointer; }
     @media (max-width: 900px) {
       body {
         grid-template-columns: minmax(0, 1fr);
@@ -116,12 +116,14 @@
     <canvas id="tankCanvas" width="800" height="500"></canvas>
     <div class="row">
       <button class="primary" id="feedBtn">丟飼料 (Feed)</button>
-      <button id="tapBtn">敲缸壁 (Tap)</button>
+      <span class="status">直接點魚缸畫面＝敲缸壁（越靠近魚越驚）</span>
       <button id="decideBtn">立即請求 LLM JSON</button>
       <label class="status"><input type="checkbox" id="mirrorToggle" checked /> 45° 稜鏡水平鏡像</label>
       <label class="status"><input type="checkbox" id="autoToggle" checked /> 自動每 6 秒決策</label>
       <label class="status"><input type="checkbox" id="schemaToggle" checked /> 嘗試 JSON Schema</label>
       <label class="status"><input type="checkbox" id="debugToggle" /> 顯示狀態除錯</label>
+      <label class="status"><input type="checkbox" id="reflexToggle" /> 反射輔助（敲缸即逃、見食即追，不等 LLM）</label>
+      <span class="status" id="countStatus"></span>
     </div>
     <div class="row">
       <div class="control">
@@ -194,20 +196,38 @@
       bubble_until: 0,
       hold_until: 0,
       heading: 0, speed: 1.2, face: 1, faceTarget: 1, phase: 0, chomp: 0,
-      zone: "CENTER", zoneRepeat: 0
+      zone: "CENTER", zoneRepeat: 0, lastTap: null, paceK: 1
     };
 
     const pellets = [];
     // 本地反射（敲缸受驚等）：在 until 之前覆蓋目標與速度，不必等 LLM
     const reflex = { until: 0, tx: 0, ty: 0, k: 1 };
+    const ripples = [];   // 敲缸的水波圈
     let engine = null;
     let isDeciding = false;
+    let pendingDecision = false;
     let lastAutoAt = 0;
     let schemaSupported = true;
 
     const ALLOWED_STATES = new Set(["CRUISE", "SEEK_FOOD", "HIDE", "REST", "CURIOUS"]);
     const ALLOWED_MOODS = new Set(["calm", "hungry", "scared", "excited", "sleepy"]);
-    const ALLOWED_ZONES = new Set(["LEFT", "RIGHT", "TOP", "BOTTOM", "CENTER", "NEAR_FOOD", "HIDE_CORNER"]);
+    const ALLOWED_ZONES = new Set(["LEFT", "RIGHT", "TOP", "BOTTOM", "CENTER", "NEAR_FOOD", "HIDE_CORNER", "AWAY_FROM_TAP"]);
+    const ALLOWED_PACES = new Set(["SLOW", "NORMAL", "FAST", "BURST"]);
+    // LLM 決定的「游動速度」→ 物理速度倍率與尾巴擺動倍率
+    const PACE = { SLOW: { k: 0.5, tail: 0.6 }, NORMAL: { k: 1, tail: 1 }, FAST: { k: 1.5, tail: 1.5 }, BURST: { k: 2.4, tail: 2.2 } };
+    const counts = { llm: 0, fb: 0 };
+
+    // 發生過的事件，交給 LLM 當作「記憶」
+    const eventLog = [];
+    function pushEvent(type, x, y) {
+      eventLog.push({ type, x, y, t: performance.now() });
+      if (eventLog.length > 8) eventLog.shift();
+    }
+    function recentEventsText() {
+      const t = performance.now();
+      return eventLog.filter((e) => t - e.t < 20000).slice(-3)
+        .map((e) => `${e.type}@${coarsePos(e.x, e.y)} ${Math.round((t - e.t) / 1000)}s_ago`);
+    }
 
     // ---------- 區域 → 座標：LLM 只選「去哪一類地方」，具體座標由程式決定 ----------
     const clampV = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -218,6 +238,26 @@
       const h = x < canvas.width / 3 ? "left" : x > (canvas.width * 2) / 3 ? "right" : "center";
       const v = y < canvas.height / 3 ? "top" : y > (canvas.height * 2) / 3 ? "bottom" : "middle";
       return `${h}-${v}`;
+    }
+
+    // 最近 8 秒內被敲過的位置（沒有就 null）
+    function recentTap() {
+      return fish.lastTap && performance.now() - fish.lastTap.t < 8000 ? fish.lastTap : null;
+    }
+
+    // 從魚的位置出發、背向敲擊點的逃跑點；貼牆時會在 ±50° 內找空間較大的方向
+    function awayPoint(tap, len) {
+      const W = canvas.width, H = canvas.height;
+      const base = Math.atan2(fish.y - tap.y, fish.x - tap.x);
+      let best = null, bd = -Infinity;
+      for (const off of [0, 0.9, -0.9]) {
+        const a = base + off;
+        const px = clampV(fish.x + Math.cos(a) * len, 60, W - 60);
+        const py = clampV(fish.y + Math.sin(a) * len, 60, H - 60);
+        const d = Math.hypot(px - tap.x, py - tap.y) - Math.abs(off) * 30;
+        if (d > bd) { bd = d; best = [px, py]; }
+      }
+      return best;
     }
 
     function nearestPellet() {
@@ -240,24 +280,27 @@
           if (p) return [clampV(p.x / canvas.width, 0.1, 0.9), clampV(p.y / canvas.height, 0.15, 0.85)];
           return [0.5, 0.45];
         }
-        case "HIDE_CORNER":   // 躲到離自己較遠的那一側底角
-          return [fish.x < canvas.width / 2 ? rnd(0.82, 0.9) : rnd(0.1, 0.18), rnd(0.72, 0.82)];
+        case "AWAY_FROM_TAP": {
+          const tap = recentTap();
+          if (!tap) return [0.5, 0.45];
+          const [ax, ay] = awayPoint(tap, 320);
+          return [ax / canvas.width, ay / canvas.height];
+        }
+        case "HIDE_CORNER":   // 躲到離敲擊點（沒被敲就離自己）較遠的那一側底角
+        {
+          const tap = recentTap();
+          const refX = tap ? tap.x : fish.x;
+          return [refX < canvas.width / 2 ? rnd(0.82, 0.9) : rnd(0.1, 0.18), rnd(0.72, 0.82)];
+        }
         default: return [rnd(0.4, 0.6), rnd(0.38, 0.52)];
       }
     }
 
-    // 合理性檢查：不管 LLM 還是保底給的區域，都先和狀態、場景對得上再轉成座標
+    // 只做「可行性」檢查，不替 LLM 改決定：區域在當下無法執行時才退而求其次
     function finalizeDecision(d) {
       let zone = ALLOWED_ZONES.has(d.zone) ? d.zone : "CENTER";
-      const hasFood = pellets.length > 0;
-      if (zone === "NEAR_FOOD" && !hasFood) zone = "CENTER";
-      if (d.state === "SEEK_FOOD") zone = hasFood ? "NEAR_FOOD" : (zone === "HIDE_CORNER" ? "CENTER" : zone);
-      if (d.state === "HIDE") zone = "HIDE_CORNER";
-      if (d.state === "REST" && zone !== "BOTTOM" && zone !== "HIDE_CORNER") zone = "BOTTOM";
-      // 巡游/好奇不要第三次連續選同一區，避免原地打轉
-      if ((d.state === "CRUISE" || d.state === "CURIOUS") && zone === fish.zone && fish.zoneRepeat >= 1) {
-        zone = pick(["LEFT", "RIGHT", "TOP", "CENTER", "BOTTOM"].filter((z) => z !== zone));
-      }
+      if (zone === "NEAR_FOOD" && pellets.length === 0) zone = "CENTER";    // 沒飼料可去
+      if (zone === "AWAY_FROM_TAP" && !recentTap()) zone = "CENTER";        // 沒被敲過
       const [nx, ny] = resolveZone(zone);
       return { ...d, zone, target_norm: [Number(nx.toFixed(2)), Number(ny.toFixed(2))] };
     }
@@ -268,12 +311,12 @@
       properties: {
         state: { type: "string", enum: ["CRUISE", "SEEK_FOOD", "HIDE", "REST", "CURIOUS"] },
         mood: { type: "string", enum: ["calm", "hungry", "scared", "excited", "sleepy"] },
-        zone: { type: "string", enum: ["LEFT", "RIGHT", "TOP", "BOTTOM", "CENTER", "NEAR_FOOD", "HIDE_CORNER"] },
-        tail_speed: { type: "number", minimum: 0.2, maximum: 3.0 },
+        zone: { type: "string", enum: ["LEFT", "RIGHT", "TOP", "BOTTOM", "CENTER", "NEAR_FOOD", "HIDE_CORNER", "AWAY_FROM_TAP"] },
+        speed: { type: "string", enum: ["SLOW", "NORMAL", "FAST", "BURST"] },
         bubble: { type: "string", maxLength: 10 },
         hold_sec: { type: "number", minimum: 2, maximum: 12 }
       },
-      required: ["state", "mood", "zone", "tail_speed", "bubble", "hold_sec"]
+      required: ["state", "mood", "zone", "speed", "bubble", "hold_sec"]
     };
 
     const logEl = document.getElementById("logOut");
@@ -330,7 +373,7 @@
     function fallbackUtilityDecision(stateEnv) {
       const scores = {
         SEEK_FOOD: (stateEnv.hunger_pct / 100) * 1.4 + (pellets.length > 0 ? 0.8 : 0),
-        HIDE: (stateEnv.fear_pct / 100) * 1.8,
+        HIDE: (stateEnv.fear_pct / 100) * 1.8 + (recentTap() ? 0.6 : 0),
         REST: (stateEnv.light_pct < 20 ? 0.9 : 0.1) + (stateEnv.temp_c > 31 ? 0.5 : 0),
         CURIOUS: stateEnv.last_event === "tap" ? 0.4 : 0.55,
         CRUISE: 0.7
@@ -340,10 +383,10 @@
         state: bestState,
         mood: bestState === "HIDE" ? "scared" : bestState === "SEEK_FOOD" ? "hungry" : bestState === "REST" ? "sleepy" : "calm",
         zone: bestState === "SEEK_FOOD" ? (pellets.length > 0 ? "NEAR_FOOD" : "CENTER")
-          : bestState === "HIDE" ? "HIDE_CORNER"
+          : bestState === "HIDE" ? (recentTap() ? "AWAY_FROM_TAP" : "HIDE_CORNER")
           : bestState === "REST" ? "BOTTOM"
           : pick(["LEFT", "RIGHT", "TOP", "CENTER"]),
-        tail_speed: bestState === "HIDE" ? 2.4 : bestState === "REST" ? 0.4 : 1.1,
+        speed: bestState === "HIDE" ? "BURST" : bestState === "REST" ? "SLOW" : bestState === "SEEK_FOOD" ? "FAST" : "NORMAL",
         bubble: bestState === "SEEK_FOOD" ? "有飼料！" : bestState === "HIDE" ? "先躲一下" : "咕嚕",
         hold_sec: 4
       };
@@ -371,7 +414,7 @@
         state,
         mood,
         zone,
-        tail_speed: Number(toNum(parsed.tail_speed, fallbackState.tail_speed, 0.2, 3.0).toFixed(1)),
+        speed: ALLOWED_PACES.has(String(parsed.speed ?? "").toUpperCase()) ? String(parsed.speed).toUpperCase() : fallbackState.speed,
         bubble,
         hold_sec: Math.round(toNum(parsed.hold_sec, fallbackState.hold_sec, 2, 12))
       };
@@ -385,7 +428,13 @@
       fish.mood = decision.mood;
       fish.target_x = decision.target_norm[0] * canvas.width;
       fish.target_y = decision.target_norm[1] * canvas.height;
-      fish.tail_speed = decision.tail_speed;
+      const pace = PACE[decision.speed] ?? PACE.NORMAL;
+      fish.paceK = pace.k;
+      fish.tail_speed = pace.tail;
+      if (source !== "init_fallback") {
+        source.startsWith("webllm") ? counts.llm++ : counts.fb++;
+        document.getElementById("countStatus").textContent = `LLM 決策 ${counts.llm} ／ 保底 ${counts.fb}`;
+      }
       fish.bubble = decision.bubble;
       fish.bubble_until = performance.now() + 4000;
       fish.hold_until = performance.now() + decision.hold_sec * 1000;
@@ -394,8 +443,8 @@
 
     async function callChatCompletion(messages, useSchema) {
       const body = {
-        temperature: 0.1,
-        max_tokens: 140,
+        temperature: 0.4,   // 帶點變化，魚才不會每次都做一樣的事
+        max_tokens: 150,
         messages
       };
       if (useSchema) {
@@ -409,15 +458,21 @@
     }
 
     async function runDecision() {
-      if (isDeciding) return;
+      if (isDeciding) { pendingDecision = true; return; }   // 決策中又發生事件：做完立刻再問一次
       isDeciding = true;
 
+      const nearest = nearestPellet();
       const payload = {
-        ...env,
+        temp_c: env.temp_c,
+        light_pct: env.light_pct,
+        hunger_pct: Math.round(env.hunger_pct),
+        fear_pct: Math.round(env.fear_pct),
+        last_event: env.last_event,
         pellets_count: pellets.length,
-        current_fish_state: fish.state,
         fish_pos: coarsePos(fish.x, fish.y),
-        food_pos: nearestPellet() ? coarsePos(nearestPellet().x, nearestPellet().y) : "none",
+        food_pos: nearest ? coarsePos(nearest.x, nearest.y) : "none",
+        recent_events: recentEventsText(),
+        last_state: fish.state,
         last_zone: fish.zone
       };
       const fallback = fallbackUtilityDecision(payload);
@@ -432,19 +487,20 @@
         {
           role: "system",
           content:
-            "你是桌面 AI 魚缸的行為決策器。只輸出一個 JSON 物件，不要任何說明文字，每個欄位都填一個具體的值。\n" +
+            "你是一隻小魚的大腦，根據現況決定牠下一步怎麼做。牠的個性：貪吃、有點膽小、愛好奇。只輸出一個 JSON 物件，不要任何說明文字，每個欄位都填具體的值。\n" +
             "state：CRUISE 巡游、SEEK_FOOD 找食物、HIDE 躲藏、REST 休息、CURIOUS 好奇。\n" +
-            "zone（要去的區域）：LEFT 左側、RIGHT 右側、TOP 上方、BOTTOM 底部、CENTER 中央、NEAR_FOOD 飼料旁、HIDE_CORNER 角落躲藏。\n" +
-            "規則：有飼料且餓 → SEEK_FOOD + NEAR_FOOD；fear_pct 高 → HIDE + HIDE_CORNER；光線很低或太熱 → REST + BOTTOM；其餘 CRUISE 或 CURIOUS，並選和 last_zone 不同的區域。\n" +
-            '範例一：{"state":"SEEK_FOOD","mood":"hungry","zone":"NEAR_FOOD","tail_speed":1.6,"bubble":"開飯啦","hold_sec":5}\n' +
-            '範例二：{"state":"HIDE","mood":"scared","zone":"HIDE_CORNER","tail_speed":2.4,"bubble":"嚇到了","hold_sec":8}\n' +
-            '範例三：{"state":"CRUISE","mood":"calm","zone":"RIGHT","tail_speed":1.0,"bubble":"晃晃","hold_sec":6}'
+            "zone（要去的區域）：LEFT 左側、RIGHT 右側、TOP 上方、BOTTOM 底部、CENTER 中央、NEAR_FOOD 飼料旁、HIDE_CORNER 遠處角落、AWAY_FROM_TAP 遠離被敲的地方。\n" +
+            "speed（游動速度）：SLOW、NORMAL、FAST、BURST（受驚時衝刺）。bubble：魚此刻心裡的一句話，8 字內。hold_sec：這個行為維持幾秒。\n" +
+            "判斷參考：越餓越想吃，餓的時候看到飼料會衝過去；剛被敲過會害怕，想離被敲的地方遠一點、不敢吃東西；太暗或太熱想休息；沒事就隨意逛逛，別老是選 last_zone。\n" +
+            '範例一：{"state":"SEEK_FOOD","mood":"hungry","zone":"NEAR_FOOD","speed":"FAST","bubble":"開飯啦","hold_sec":5}\n' +
+            '範例二：{"state":"HIDE","mood":"scared","zone":"AWAY_FROM_TAP","speed":"BURST","bubble":"嚇到了","hold_sec":6}\n' +
+            '範例三：{"state":"CRUISE","mood":"calm","zone":"RIGHT","speed":"SLOW","bubble":"晃晃","hold_sec":8}'
         },
         {
           role: "user",
           content:
-            "目前狀態如下，請輸出這隻魚下一步行為的 JSON。mood 可選 calm、hungry、scared、excited、sleepy。\n" +
-            "fish_pos 是魚現在的位置，food_pos 是最近飼料的位置（none 代表沒有），last_zone 是上次去的區域。\n" +
+            "現在的狀況如下，請決定這隻魚下一步。mood 可選 calm、hungry、scared、excited、sleepy。\n" +
+            "fish_pos 是魚的位置，food_pos 是最近飼料的位置（none 代表沒有），recent_events 是最近發生的事（tap=被敲缸、feed=被餵食，含位置與幾秒前），last_state 與 last_zone 是上一個決策。\n" +
             JSON.stringify(payload)
         }
       ];
@@ -471,6 +527,7 @@
       } finally {
         env.last_event = "idle";
         isDeciding = false;
+        if (pendingDecision) { pendingDecision = false; runDecision(); }
       }
     }
 
@@ -540,8 +597,9 @@
         pellets.push({ x: 200 + Math.random() * 400, y: 20, vy: 0.7 + Math.random() * 0.5, ph: Math.random() * 6.28 });
       }
       env.last_event = "feed";
-      // 本地反射：魚立刻注意到飼料（餓就衝過去，不餓就好奇地靠近看看）
-      if (fish.state !== "HIDE") {
+      pushEvent("feed", pellets[0].x, 20);
+      // 反射輔助才會由程式直接讓魚轉向飼料；預設交給 LLM
+      if (document.getElementById("reflexToggle").checked && fish.state !== "HIDE") {
         const t = performance.now();
         fish.state = env.hunger_pct > 35 ? "SEEK_FOOD" : "CURIOUS";
         fish.target_x = pellets[0].x;
@@ -553,19 +611,46 @@
       runDecision();
     });
 
-    document.getElementById("tapBtn").addEventListener("click", () => {
-      env.fear_pct = Math.min(100, env.fear_pct + 45);
-      env.last_event = "tap";
-      // 本地反射：立刻受驚爆衝到對側，LLM 之後再決定要躲多久
+    // 敲缸：點魚缸畫面的位置。預設只把「發生了什麼、在哪裡」告訴 LLM，怎麼反應由 LLM 決定
+    function tapTank(x, y) {
       const t = performance.now();
-      reflex.until = t + 1200;
-      reflex.tx = fish.x < canvas.width / 2 ? canvas.width * (0.78 + Math.random() * 0.12) : canvas.width * (0.1 + Math.random() * 0.12);
-      reflex.ty = canvas.height * (0.2 + Math.random() * 0.6);
-      reflex.k = 2.4;
-      fish.speed = Math.max(fish.speed, 3.5);
-      fish.bubble = "嚇！";
+      const diag = Math.hypot(canvas.width, canvas.height);
+      const prox = 1 - Math.min(1, Math.hypot(fish.x - x, fish.y - y) / (diag * 0.6));   // 0~1，越近越大
+      env.fear_pct = Math.min(100, env.fear_pct + 15 + 45 * prox);
+      env.last_event = "tap";
+      fish.lastTap = { x, y, t };
+      ripples.push({ x, y, t });
+      pushEvent("tap", x, y);
+
+      if (document.getElementById("reflexToggle").checked) {
+        // 反射輔助：不等 LLM，立刻猛轉向衝刺並躲藏，LLM 之後再接手
+        const [px, py] = awayPoint(fish.lastTap, 280 + 140 * prox);
+        reflex.until = t + 700 + 700 * prox;
+        reflex.tx = px; reflex.ty = py;
+        reflex.k = 1.5 + 1.3 * prox;
+        fish.speed = Math.max(fish.speed, 1.5 + 3 * prox);
+        let diff = Math.atan2(py - fish.y, px - fish.x) - fish.heading;
+        diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+        fish.heading += diff * (0.4 + 0.5 * prox);
+        fish.state = "HIDE";
+        fish.target_x = px; fish.target_y = py;
+        fish.hold_until = t + 2500;
+        fish.bubble = prox > 0.5 ? "嚇！" : "咦？";
+      } else {
+        // 純 LLM：魚只是感覺到震動而愣住一下，等 LLM 決定怎麼辦
+        fish.speed *= 0.3;
+        fish.bubble = "!";
+      }
       fish.bubble_until = t + 1200;
       runDecision();
+    }
+
+    canvas.addEventListener("pointerdown", (e) => {
+      const r = canvas.getBoundingClientRect();
+      let x = ((e.clientX - r.left) / r.width) * canvas.width;
+      const y = ((e.clientY - r.top) / r.height) * canvas.height;
+      if (document.getElementById("mirrorToggle").checked) x = canvas.width - x;   // 鏡像時畫面左右相反
+      tapTank(x, y);
     });
 
     document.getElementById("decideBtn").addEventListener("click", runDecision);
@@ -608,8 +693,10 @@
         if (d < nd) { nd = d; nearest = p; }
       }
       // 看得到飼料且肚子餓（或 LLM 說要找食物）就直接游過去
+      // 預設只有 LLM 說 SEEK_FOOD 才追飼料；開啟「反射輔助」時，餓了看到近處的飼料也會自己追
+      const assist = document.getElementById("reflexToggle").checked;
       const chasing = !reflexOn && nearest && fish.state !== "HIDE" &&
-        (fish.state === "SEEK_FOOD" || (env.hunger_pct > 40 && nd < 260));
+        (fish.state === "SEEK_FOOD" || (assist && env.hunger_pct > 40 && nd < 260));
 
       let tx = fish.target_x, ty = fish.target_y;
       if (reflexOn) {
@@ -628,15 +715,14 @@
 
       // ---------- 轉向式移動：有最大速度、最大轉角，到站減速 ----------
       const tempK = 0.6 + ((env.temp_c - 18) / 16) * 0.8;
-      const stateK = { HIDE: 1.6, SEEK_FOOD: 1.2, CURIOUS: 1.0, CRUISE: 0.8, REST: 0.35 }[fish.state] ?? 1;
-      const maxSpeed = 2.2 * tempK * stateK * (reflexOn ? reflex.k : 1);
+      const maxSpeed = 2.2 * tempK * fish.paceK * (reflexOn ? reflex.k : 1);   // 速度快慢由 LLM 的 speed 決定
       const dx = tx - fish.x, dy = ty - fish.y;
       const dist = Math.hypot(dx, dy);
       const hover = dist < 30 && !chasing && !reflexOn;   // 到了就懸停，不繞圈
 
       let diff = Math.atan2(dy, dx) - fish.heading;
       diff = Math.atan2(Math.sin(diff), Math.cos(diff));
-      const turnRate = (reflexOn ? 0.18 : fish.state === "HIDE" ? 0.08 : 0.04) * (0.6 + 0.4 * tempK);
+      const turnRate = (reflexOn ? 0.18 : 0.03 + 0.035 * fish.paceK) * (0.6 + 0.4 * tempK);
       if (!hover) fish.heading += clamp(diff, -turnRate, turnRate);
 
       const arrive = chasing ? Math.max(0.5, Math.min(1, dist / 60)) : Math.min(1, dist / 120);
@@ -671,6 +757,17 @@
         ctx.beginPath();
         ctx.arc(p.x, p.y, 5, 0, Math.PI * 2);
         ctx.fill();
+      }
+
+      for (let i = ripples.length - 1; i >= 0; i--) {
+        const r = ripples[i];
+        const age = (now - r.t) / 700;
+        if (age >= 1) { ripples.splice(i, 1); continue; }
+        ctx.strokeStyle = `rgba(186, 230, 253, ${(1 - age) * 0.6})`;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(r.x, r.y, 8 + age * 70, 0, Math.PI * 2);
+        ctx.stroke();
       }
 
       // 魚身：沿脊椎取點，側向位移隨相位往尾巴傳遞（身體會彎）
