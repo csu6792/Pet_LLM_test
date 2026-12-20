@@ -321,6 +321,51 @@
       required: ["state", "mood", "zone", "speed", "bubble", "hold_sec"]
     };
 
+    // 快速模式（互動事件）只問最少欄位；mood / bubble / hold_sec 由本地表依 state 補上
+    const FAST_SCHEMA = {
+      ...DECISION_SCHEMA,
+      properties: { state: DECISION_SCHEMA.properties.state, zone: DECISION_SCHEMA.properties.zone, speed: DECISION_SCHEMA.properties.speed },
+      required: ["state", "zone", "speed"]
+    };
+    const FAST_DEFAULTS = {
+      SEEK_FOOD: { mood: "hungry", hold: 5, bubbles: ["開飯啦", "有吃的！", "好餓"] },
+      HIDE: { mood: "scared", hold: 6, bubbles: ["嚇到了", "好可怕", "快躲"] },
+      REST: { mood: "sleepy", hold: 8, bubbles: ["好累", "歇歇", "呼～"] },
+      CURIOUS: { mood: "excited", hold: 5, bubbles: ["咦？", "那是什麼", "好奇"] },
+      CRUISE: { mood: "calm", hold: 6, bubbles: ["晃晃", "咕嚕", "游游"] }
+    };
+    const EXAMPLES = [
+      ["hungry, pellets present", { state: "SEEK_FOOD", mood: "hungry", zone: "NEAR_FOOD", speed: "FAST", bubble: "開飯啦", hold_sec: 5 }],
+      ["terrified", { state: "HIDE", mood: "scared", zone: "HIDE_CORNER", speed: "BURST", bubble: "好可怕", hold_sec: 8 }],
+      ["too_hot", { state: "REST", mood: "sleepy", zone: "BOTTOM", speed: "SLOW", bubble: "好熱喔", hold_sec: 10 }]
+    ];
+
+    function buildMessages(view, fast) {
+      const m = (x) => (fast ? "" : ` + ${x}`);
+      const sys = [
+        `You are the brain of a small pet fish (greedy, timid, curious). Output exactly one JSON object and nothing else. Fields: ${fast ? "state, zone, speed" : "state, mood, zone, speed, bubble, hold_sec"}.`,
+        "state: CRUISE, SEEK_FOOD, HIDE, REST, CURIOUS.",
+        ...(fast ? [] : ["mood: calm, hungry, scared, excited, sleepy."]),
+        "speed: SLOW, NORMAL, FAST, BURST.",
+        "zone: LEFT, RIGHT, TOP, BOTTOM, CENTER, NEAR_FOOD (next to pellets), HIDE_CORNER (far corner), AWAY_FROM_TAP (far from where the glass was tapped).",
+        ...(fast ? [] : ["bubble: the fish's thought in Traditional Chinese, at most 8 characters, matching its feeling. hold_sec: integer seconds."]),
+        "Rules, first match wins:",
+        `1. fear is scared or terrified -> HIDE${m("scared")} + FAST or BURST; zone AWAY_FROM_TAP if recent_events has a tap, else HIDE_CORNER.`,
+        `2. water_temp is warm, too_hot or too_cold, or light is very_dark -> REST${m("sleepy")} + BOTTOM + SLOW.`,
+        `3. hunger is hungry or starving and pellets_count > 0 -> SEEK_FOOD${m("hungry")} + NEAR_FOOD. If hunger is full or not_hungry, ${fast ? "" : "mood must NOT be hungry and "}state must NOT be SEEK_FOOD.`,
+        `4. Otherwise CRUISE or CURIOUS${fast ? "" : " with calm or excited"}, and a zone different from last_zone.`,
+        "urgent lists the strongest current conditions; handle them first.",
+        ...EXAMPLES.map(([label, o]) => {
+          const out = fast ? { state: o.state, zone: o.zone, speed: o.speed } : o;
+          return `Example (${label}): ${JSON.stringify(out)}`;
+        })
+      ].join("\n");
+      return [
+        { role: "system", content: sys },
+        { role: "user", content: "Current situation (hunger, fear, water_temp, light are levels; urgent = strongest current conditions):\n" + JSON.stringify(view) }
+      ];
+    }
+
     const logEl = document.getElementById("logOut");
     const jsonEl = document.getElementById("jsonOut");
     const statusEl = document.getElementById("engineStatus");
@@ -394,7 +439,7 @@
       };
     }
 
-    function extractAndValidateJson(rawText, fallbackState) {
+    function extractAndValidateJson(rawText, fallbackState, fast) {
       const cleaned = sanitizeRangeExpressions(rawText);
       const parsed = JSON.parse(cleaned);
 
@@ -412,6 +457,13 @@
       }
       bubble = bubble.slice(0, 8);
 
+      if (fast) {
+        const d = FAST_DEFAULTS[state];
+        return {
+          state, zone, mood: d.mood, bubble: pick(d.bubbles), hold_sec: d.hold,
+          speed: ALLOWED_PACES.has(String(parsed.speed ?? "").toUpperCase()) ? String(parsed.speed).toUpperCase() : fallbackState.speed
+        };
+      }
       return {
         state,
         mood,
@@ -443,17 +495,17 @@
       jsonEl.textContent = JSON.stringify({ source, ...decision }, null, 2);
     }
 
-    async function callChatCompletion(messages, useSchema) {
+    async function callChatCompletion(messages, useSchema, fast) {
       const body = {
         temperature: 0.4,   // 帶點變化，魚才不會每次都做一樣的事
-        max_tokens: 80,
+        max_tokens: fast ? 40 : 80,
         messages
       };
       if (useSchema) {
         body.response_format = {
           type: "json_object",
           // WebLLM 的 schema 欄位必須是「字串」，傳物件會被拒絕或忽略，導致沒有受限解碼
-          schema: JSON.stringify(DECISION_SCHEMA)
+          schema: JSON.stringify(fast ? FAST_SCHEMA : DECISION_SCHEMA)
         };
       }
       return engine.chat.completions.create(body);
@@ -513,56 +565,33 @@
         return;
       }
 
-      const messages = [
-        {
-          role: "system",
-          content:
-            "You are the brain of a small pet fish (greedy, timid, curious). Output exactly one JSON object and nothing else. Fields: state, mood, zone, speed, bubble, hold_sec.\n" +
-            "state: CRUISE, SEEK_FOOD, HIDE, REST, CURIOUS. mood: calm, hungry, scared, excited, sleepy. speed: SLOW, NORMAL, FAST, BURST.\n" +
-            "zone: LEFT, RIGHT, TOP, BOTTOM, CENTER, NEAR_FOOD (next to pellets), HIDE_CORNER (far corner), AWAY_FROM_TAP (far from where the glass was tapped).\n" +
-            "bubble: the fish's thought in Traditional Chinese, at most 8 characters, matching its feeling. hold_sec: integer seconds.\n" +
-            "Rules, first match wins:\n" +
-            "1. fear is scared or terrified -> HIDE + scared + FAST or BURST; zone AWAY_FROM_TAP if recent_events has a tap, else HIDE_CORNER.\n" +
-            "2. water_temp is warm, too_hot or too_cold, or light is very_dark -> REST + sleepy + BOTTOM + SLOW.\n" +
-            "3. hunger is hungry or starving and pellets_count > 0 -> SEEK_FOOD + hungry + NEAR_FOOD. If hunger is full or not_hungry, mood must NOT be hungry and state must NOT be SEEK_FOOD.\n" +
-            "4. Otherwise CRUISE or CURIOUS with calm or excited, and a zone different from last_zone.\n" +
-            "urgent lists the strongest current conditions; handle them first.\n" +
-            'Example (hungry, pellets present): {"state":"SEEK_FOOD","mood":"hungry","zone":"NEAR_FOOD","speed":"FAST","bubble":"開飯啦","hold_sec":5}\n' +
-            'Example (terrified): {"state":"HIDE","mood":"scared","zone":"HIDE_CORNER","speed":"BURST","bubble":"好可怕","hold_sec":8}\n' +
-            'Example (too_hot): {"state":"REST","mood":"sleepy","zone":"BOTTOM","speed":"SLOW","bubble":"好熱喔","hold_sec":10}'
-        },
-        {
-          role: "user",
-          content:
-            "Current situation (hunger, fear, water_temp, light are levels; urgent = strongest current conditions):\n" +
-            JSON.stringify(view)
-        }
-      ];
+      const fast = !(opts?.auto || opts?.full);   // 自動決策／手動按鈕＝完整；互動事件＝快速
+      const messages = buildMessages(view, fast);
 
       try {
         const wantSchema = document.getElementById("schemaToggle").checked && schemaSupported;
         let res;
         try {
-          res = await callChatCompletion(messages, wantSchema);
+          res = await callChatCompletion(messages, wantSchema, fast);
         } catch (schemaErr) {
           if (!wantSchema) throw schemaErr;
           schemaSupported = false;
           log(`Schema 不支援，降級一般呼叫 (${schemaErr.message})`);
-          res = await callChatCompletion(messages, false);
+          res = await callChatCompletion(messages, false, fast);
         }
 
         const content = res.choices?.[0]?.message?.content ?? "";
         const ms = performance.now() - t0;
         lastLatency = ms;
-        log(`LLM ${(ms / 1000).toFixed(1)}s raw: ${content}`);
+        log(`LLM ${fast ? "fast" : "full"} ${(ms / 1000).toFixed(1)}s raw: ${content}`);
         if (pendingDecision) { log("結果已過時（期間又有新事件），丟棄並重問"); return; }
-        const valid = extractAndValidateJson(content, fallback);
+        const valid = extractAndValidateJson(content, fallback, fast);
         // 一致性檢查：不餓卻回 hungry 只是照抄範例，修正情緒標籤（不改行為決定）
         if (valid.mood === "hungry" && payload.hunger_pct < 40) {
           log(`mood hungry 與 hunger=${payload.hunger_pct} 矛盾，改為依 state 修正`);
           valid.mood = valid.state === "HIDE" ? "scared" : valid.state === "REST" ? "sleepy" : "calm";
         }
-        applyDecision(valid, "webllm_lfm2_5");
+        applyDecision(valid, fast ? "webllm_fast" : "webllm_lfm2_5");
       } catch (err) {
         log(`LLM fallback (${err.message})`);
         applyDecision(fallback, "fallback_after_error");
@@ -603,7 +632,7 @@
         });
         statusEl.textContent = `已就緒：${modelId}`;
         log(`Engine ready: ${modelId}`);
-        runDecision();
+        runDecision({ full: true });
       } catch (err) {
         statusEl.textContent = "載入失敗（維持本地保底）";
         log(`Load error: ${err.message}`);
@@ -706,7 +735,7 @@
       tapTank(x, y);
     });
 
-    document.getElementById("decideBtn").addEventListener("click", () => runDecision());
+    document.getElementById("decideBtn").addEventListener("click", () => runDecision({ full: true }));
 
     function loop(now) {
       env.time_sec = now / 1000;
